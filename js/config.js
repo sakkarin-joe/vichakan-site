@@ -27,7 +27,7 @@ window.APP_CONFIG = {
     enabled: true,
     rootFolderId: '',
     rootFolderName: 'เอกสารกลุ่มบริหารงานวิชาการ_SSWK',
-    gasWebAppUrl: '',
+    gasWebAppUrl: 'https://script.google.com/macros/s/AKfycbwMKJojf8w9TbuYdydrHzC2vqZbh8TFFRM_cxJH5Rv3BB1GtEv5A8fWq4WNupKhFKxO/exec',
     autoSubfolderByTerm: true,
     autoSubfolderByTab: true,
     autoSubfolderBySubject: true,
