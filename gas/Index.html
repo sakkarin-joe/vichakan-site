@@ -1520,7 +1520,7 @@ window.APP_CONFIG = {
     enabled: true,
     rootFolderId: '',
     rootFolderName: 'เอกสารกลุ่มบริหารงานวิชาการ_SSWK',
-    gasWebAppUrl: '',
+    gasWebAppUrl: 'https://script.google.com/macros/s/AKfycbwMKJojf8w9TbuYdydrHzC2vqZbh8TFFRM_cxJH5Rv3BB1GtEv5A8fWq4WNupKhFKxO/exec',
     autoSubfolderByTerm: true,
     autoSubfolderByTab: true,
     autoSubfolderBySubject: true,
@@ -2346,6 +2346,7 @@ window.Store = (function () {
   const DB_KEY = 'academic_sswk_prod_db_v1';
   const SESSION_KEY = 'academic_sswk_prod_session_v1';
   const QUEUE_KEY = 'academic_sswk_sync_queue_v1';
+  const CONFIG_URL_KEY = 'academic_sswk_cfg_gas_url_v1';
 
   // ตัวสำรองในหน่วยความจำ กรณี Google Apps Script iframe หรือเบราว์เซอร์บล็อก localStorage / sessionStorage
   const memLocal = {};
@@ -2377,9 +2378,11 @@ window.Store = (function () {
   }
 
   let draining = false;
+  let drainPromise = null;
+  let activeSyncPromise = null;
   let pollTimer = null;
   let syncListeners = [];
-  let syncState = { status: 'idle', pending: 0, lastSyncedAt: '' }; // idle | syncing | synced | queued | offline
+  let syncState = { status: 'idle', pending: 0, lastSyncedAt: '', syncedFromCloud: false, lastError: '' }; // idle | syncing | synced | queued | offline
 
   // ล้างคีย์ข้อมูลจำลองเวอร์ชันเก่าออกอัตโนมัติ
   ['hr_sswk_db_v1', 'hr_sswk_session_v1', 'academic_sswk_db_v2', 'academic_sswk_session_v2'].forEach((k) => lsDel(k));
@@ -2390,7 +2393,18 @@ window.Store = (function () {
 
   function hasCloudEndpoint(db) {
     const d = db || loadDB();
-    return isGAS() || !!(d.drive && d.drive.gasWebAppUrl);
+    const url = (d.drive && String(d.drive.gasWebAppUrl || '').trim())
+      || (APP_CONFIG.defaultDrive && String(APP_CONFIG.defaultDrive.gasWebAppUrl || '').trim());
+    return isGAS() || !!url;
+  }
+
+  function resolveGasUrl(db) {
+    const d = db || loadDB();
+    return String(
+      (d && d.drive && d.drive.gasWebAppUrl)
+      || (APP_CONFIG.defaultDrive && APP_CONFIG.defaultDrive.gasWebAppUrl)
+      || ''
+    ).trim();
   }
 
   function isExecutive(userOrRoles) {
@@ -2414,7 +2428,7 @@ window.Store = (function () {
 
   function createInitialProductionDB() {
     return {
-      dbVersion: 1,
+      dbVersion: 0,
       school: Object.assign({}, APP_CONFIG.school),
       drive: Object.assign({}, APP_CONFIG.defaultDrive),
       email: Object.assign({}, APP_CONFIG.defaultEmail),
@@ -2442,9 +2456,31 @@ window.Store = (function () {
 
   function sanitizeDB(db) {
     const clean = Object.assign(createInitialProductionDB(), db || {});
-    clean.dbVersion = Number(clean.dbVersion || 1);
+    clean.dbVersion = Number((db && db.dbVersion != null) ? db.dbVersion : 0);
     clean.school = Object.assign({}, APP_CONFIG.school, clean.school || {});
-    clean.drive = Object.assign({}, APP_CONFIG.defaultDrive, clean.drive || {});
+
+    const defDrive = APP_CONFIG.defaultDrive || {};
+    const rawDrive = (clean.drive && typeof clean.drive === 'object') ? clean.drive : {};
+    clean.drive = Object.assign({}, defDrive, rawDrive);
+    const defGasUrl = String(defDrive.gasWebAppUrl || '').trim();
+    const curGasUrl = String(clean.drive.gasWebAppUrl || '').trim();
+    if (!curGasUrl && defGasUrl) {
+      clean.drive.gasWebAppUrl = defGasUrl;
+      lsSet(CONFIG_URL_KEY, defGasUrl);
+    } else if (defGasUrl) {
+      // หากมีการอัปเดต gasWebAppUrl ใหม่ใน js/config.js บน GitHub ให้เครื่องผู้ใช้ทุกเครื่องรับลิงก์ใหม่อัตโนมัติ
+      const prevCfgUrl = String(lsGet(CONFIG_URL_KEY) || '').trim();
+      if (prevCfgUrl !== defGasUrl) {
+        if (!curGasUrl || curGasUrl === prevCfgUrl) {
+          clean.drive.gasWebAppUrl = defGasUrl;
+        }
+        lsSet(CONFIG_URL_KEY, defGasUrl);
+      }
+    }
+    if (!String(clean.drive.rootFolderId || '').trim() && defDrive.rootFolderId) {
+      clean.drive.rootFolderId = String(defDrive.rootFolderId).trim();
+    }
+
     clean.email = Object.assign({}, APP_CONFIG.defaultEmail, clean.email || {});
     clean.terms = (Array.isArray(clean.terms) && clean.terms.length)
       ? clean.terms
@@ -2660,6 +2696,48 @@ window.Store = (function () {
     });
   }
 
+  async function parseGasJsonResponse(resp) {
+    const text = await resp.text();
+    const trimmed = String(text || '').trim();
+    if (!trimmed) throw new Error('เซิร์ฟเวอร์ไม่ส่งข้อมูลตอบกลับ');
+    try {
+      return JSON.parse(trimmed);
+    } catch (_) {
+      if (trimmed.startsWith('<')) {
+        throw new Error('Google Apps Script ตอบกลับเป็นหน้า HTML (กรุณาตรวจสอบสิทธิ์ Deploy Web App เป็น "ทุกคน / Anyone")');
+      }
+      throw new Error('รูปแบบข้อมูลจากเซิร์ฟเวอร์ไม่ถูกต้อง');
+    }
+  }
+
+  async function callGasHttpPost(gasUrl, payload, timeoutMs) {
+    const resp = await fetchWithTimeout(gasUrl, {
+      method: 'POST',
+      mode: 'cors',
+      redirect: 'follow',
+      credentials: 'omit',
+      cache: 'no-store',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify(payload)
+    }, timeoutMs || 18000);
+    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+    return parseGasJsonResponse(resp);
+  }
+
+  async function callGasHttpGet(gasUrl, action, timeoutMs) {
+    const sep = gasUrl.indexOf('?') >= 0 ? '&' : '?';
+    const url = gasUrl + sep + 'action=' + encodeURIComponent(action) + '&_t=' + Date.now();
+    const resp = await fetchWithTimeout(url, {
+      method: 'GET',
+      mode: 'cors',
+      redirect: 'follow',
+      credentials: 'omit',
+      cache: 'no-store'
+    }, timeoutMs || 18000);
+    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+    return parseGasJsonResponse(resp);
+  }
+
   function callCloudMutateOnce(op, data, seedDb, gasUrl) {
     if (isGAS()) {
       return runGasWithTimeout((done) => {
@@ -2667,14 +2745,11 @@ window.Store = (function () {
           .withSuccessHandler((res) => done(res || { ok: false, error: 'ไม่มีข้อมูลตอบกลับ' }))
           .withFailureHandler((err) => done({ ok: false, retryable: true, error: (err && err.message) || 'GAS error' }))
           .apiMutate(op, data, seedDb);
-      }, 15000, { ok: false, retryable: true, error: 'การเชื่อมต่อเซิร์ฟเวอร์หมดเวลา' });
+      }, 20000, { ok: false, retryable: true, error: 'การเชื่อมต่อเซิร์ฟเวอร์หมดเวลา' });
     }
     if (gasUrl) {
-      return fetchWithTimeout(gasUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({ action: 'mutate', op, data, seedDb })
-      }, 15000).then((r) => r.json()).catch((err) => ({ ok: false, retryable: true, error: err.message }));
+      return callGasHttpPost(gasUrl, { action: 'mutate', op, data, seedDb }, 20000)
+        .catch((err) => ({ ok: false, retryable: true, error: (err && err.message) || 'เชื่อมต่อไม่สำเร็จ' }));
     }
     return Promise.resolve({ ok: false, skipped: true });
   }
@@ -2684,66 +2759,86 @@ window.Store = (function () {
   let lastCloudError = '';
 
   async function drainQueue() {
-    if (draining) return { ok: true, cloudSynced: false };
+    if (draining && drainPromise) {
+      await drainPromise;
+      if (readQueue().length === 0) return { ok: !lastCloudError, cloudSynced: !lastCloudError, error: lastCloudError };
+    }
     const db = loadDB();
     if (!hasCloudEndpoint(db)) return { ok: true, cloudSynced: false, localOnly: true };
-    const gasUrl = db.drive && db.drive.gasWebAppUrl;
-    let queue = readQueue();
-    if (!queue.length) return { ok: true, cloudSynced: true };
+    if (!readQueue().length) return { ok: true, cloudSynced: true };
 
     draining = true;
     lastCloudError = '';
     syncState.status = 'syncing';
     emitSyncState();
-    let allOk = true;
 
-    try {
-      while (queue.length > 0) {
-        const job = queue[0];
-        let res = null;
-        for (let attempt = 0; attempt < 3; attempt++) {
-          const curSeed = sanitizeDB(loadDB());
-          res = await callCloudMutateOnce(job.op, job.data, curSeed, gasUrl);
-          if (res && res.ok) break;
-          if (res && !res.retryable) break;
-          const waitMs = Math.round((350 * Math.pow(2, attempt)) + Math.random() * 250);
-          await sleep(waitMs);
-        }
-
-        if (res && res.ok) {
-          queue.shift();
-          writeQueue(queue);
-          if (res.db) {
-            const merged = sanitizeDB(res.db);
-            if (gasUrl && !merged.drive.gasWebAppUrl) merged.drive.gasWebAppUrl = gasUrl;
-            const localNow = loadDB();
-            const localDataMap = {};
-            localNow.submissions.forEach((s) => { if (s.fileDataUrl) localDataMap[s.id] = s.fileDataUrl; });
-            merged.submissions.forEach((s) => { if (!s.fileDataUrl && localDataMap[s.id]) s.fileDataUrl = localDataMap[s.id]; });
-            writeLocalDB(merged);
+    const run = (async () => {
+      let allOk = true;
+      try {
+        while (true) {
+          const currentQueue = readQueue();
+          if (!currentQueue.length) break;
+          const job = currentQueue[0];
+          const gasUrl = resolveGasUrl(loadDB());
+          if (!isGAS() && !gasUrl) {
+            allOk = false;
+            break;
           }
-          syncState.lastSyncedAt = new Date().toISOString();
-        } else if (res && !res.retryable) {
-          allOk = false;
-          lastCloudError = (res && res.error) || 'เซิร์ฟเวอร์ปฏิเสธการบันทึก';
-          queue.shift();
-          writeQueue(queue);
-        } else {
-          allOk = false;
-          lastCloudError = (res && res.error) || 'ไม่สามารถเชื่อมต่อฐานข้อมูล Google Sheets ได้';
-          syncState.status = 'queued';
-          emitSyncState();
-          break;
+
+          let res = null;
+          for (let attempt = 0; attempt < 3; attempt++) {
+            const curSeed = sanitizeDB(loadDB());
+            res = await callCloudMutateOnce(job.op, job.data, curSeed, gasUrl);
+            if (res && res.ok) break;
+            if (res && !res.retryable) break;
+            const waitMs = Math.round((400 * Math.pow(2, attempt)) + Math.random() * 250);
+            await sleep(waitMs);
+          }
+
+          if (res && res.ok) {
+            // ลบเฉพาะงานที่ส่งสำเร็จออกจากคิวล่าสุด (ป้องกันการทับคิวที่ถูกเพิ่มระหว่างรอเครือข่าย)
+            const remaining = readQueue().filter((x) => x.id !== job.id);
+            writeQueue(remaining);
+            if (res.db && remaining.length === 0) {
+              const merged = sanitizeDB(res.db);
+              if (gasUrl && !merged.drive.gasWebAppUrl) merged.drive.gasWebAppUrl = gasUrl;
+              const localNow = loadDB();
+              const localDataMap = {};
+              localNow.submissions.forEach((s) => { if (s.fileDataUrl) localDataMap[s.id] = s.fileDataUrl; });
+              merged.submissions.forEach((s) => { if (!s.fileDataUrl && localDataMap[s.id]) s.fileDataUrl = localDataMap[s.id]; });
+              writeLocalDB(merged);
+            }
+            syncState.syncedFromCloud = true;
+            syncState.lastError = '';
+            syncState.lastSyncedAt = new Date().toISOString();
+          } else if (res && !res.retryable) {
+            allOk = false;
+            lastCloudError = (res && res.error) || 'เซิร์ฟเวอร์ปฏิเสธการบันทึก';
+            syncState.lastError = lastCloudError;
+            const remaining = readQueue().filter((x) => x.id !== job.id);
+            writeQueue(remaining);
+          } else {
+            allOk = false;
+            lastCloudError = (res && res.error) || 'ไม่สามารถเชื่อมต่อฐานข้อมูล Google Sheets ได้';
+            syncState.lastError = lastCloudError;
+            syncState.status = 'queued';
+            emitSyncState();
+            break;
+          }
         }
+        if (readQueue().length === 0) {
+          syncState.status = allOk ? 'synced' : 'offline';
+          emitSyncState();
+        }
+        return { ok: allOk, cloudSynced: allOk, error: lastCloudError };
+      } finally {
+        draining = false;
+        drainPromise = null;
       }
-      if (readQueue().length === 0) {
-        syncState.status = allOk ? 'synced' : 'offline';
-        emitSyncState();
-      }
-      return { ok: allOk, cloudSynced: allOk, error: lastCloudError };
-    } finally {
-      draining = false;
-    }
+    })();
+
+    drainPromise = run;
+    return run;
   }
 
   /**
@@ -2777,23 +2872,22 @@ window.Store = (function () {
     if (!hasCloudEndpoint(db)) {
       return { ok: false, error: 'ยังไม่ได้เชื่อมต่อ Google Apps Script (กรุณาเปิดผ่านลิงก์ Apps Script หรือตั้งค่า GAS Web App URL)' };
     }
-    const gasUrl = db.drive && db.drive.gasWebAppUrl;
+    const gasUrl = resolveGasUrl(db);
     if (isGAS()) {
       return runGasWithTimeout((done) => {
         window.google.script.run
           .withSuccessHandler((res) => done(res || { ok: false, error: 'ไม่มีข้อมูลตอบกลับ' }))
           .withFailureHandler((err) => done({ ok: false, error: err.message }))
           .apiDiagnose();
-      }, 8000, { ok: false, error: 'หมดเวลาเชื่อมต่อ Google Sheets' });
+      }, 15000, { ok: false, error: 'หมดเวลาเชื่อมต่อ Google Sheets' });
     }
     try {
-      const resp = await fetchWithTimeout(gasUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({ action: 'diagnose' })
-      }, 8000);
-      return await resp.json();
+      return await callGasHttpPost(gasUrl, { action: 'diagnose' }, 15000);
     } catch (err) {
+      try {
+        const resGet = await callGasHttpGet(gasUrl, 'diagnose', 15000);
+        if (resGet && resGet.spreadsheetId) return resGet;
+      } catch (_) {}
       return { ok: false, error: err.message };
     }
   }
@@ -2825,89 +2919,151 @@ window.Store = (function () {
   async function checkServerVersion() {
     const db = loadDB();
     if (!hasCloudEndpoint(db)) return null;
-    const gasUrl = db.drive && db.drive.gasWebAppUrl;
+    const gasUrl = resolveGasUrl(db);
     if (isGAS()) {
       return runGasWithTimeout((done) => {
         window.google.script.run
           .withSuccessHandler((res) => done(res && res.ok ? Number(res.dbVersion || 0) : null))
           .withFailureHandler(() => done(null))
           .apiGetVersion();
-      }, 6000, null);
+      }, 12000, null);
     }
     if (gasUrl) {
       try {
-        const resp = await fetchWithTimeout(gasUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-          body: JSON.stringify({ action: 'getVersion' })
-        }, 6000);
-        const res = await resp.json();
-        return res && res.ok ? Number(res.dbVersion || 0) : null;
-      } catch (_) { return null; }
+        const res = await callGasHttpPost(gasUrl, { action: 'getVersion' }, 12000);
+        if (res && res.ok && res.dbVersion != null) return Number(res.dbVersion || 0);
+      } catch (_) {
+        try {
+          const resGet = await callGasHttpGet(gasUrl, 'getVersion', 12000);
+          if (resGet && resGet.ok && resGet.dbVersion != null) return Number(resGet.dbVersion || 0);
+        } catch (_) {}
+      }
     }
     return null;
   }
 
-  async function syncFromCloud() {
+  async function syncFromCloud(opts) {
+    if (activeSyncPromise && !(opts && opts.force)) {
+      return activeSyncPromise;
+    }
+
     const localDb = loadDB();
-    const gasUrl = localDb.drive && localDb.drive.gasWebAppUrl;
-    if (!hasCloudEndpoint(localDb)) return { ok: false, db: localDb };
+    const gasUrl = resolveGasUrl(localDb);
+    if (!hasCloudEndpoint(localDb)) return { ok: false, db: localDb, error: 'ยังไม่ได้ตั้งค่า GAS Web App URL' };
 
-    if (readQueue().length > 0) await drainQueue();
+    const task = (async () => {
+      if (readQueue().length > 0) await drainQueue();
 
-    syncState.status = 'syncing';
-    emitSyncState();
-
-    const applyRemote = (remoteDb) => {
-      const merged = sanitizeDB(remoteDb);
-      if (gasUrl && !merged.drive.gasWebAppUrl) merged.drive.gasWebAppUrl = gasUrl;
-      const localDataMap = {};
-      loadDB().submissions.forEach((s) => { if (s.fileDataUrl) localDataMap[s.id] = s.fileDataUrl; });
-      merged.submissions.forEach((s) => { if (!s.fileDataUrl && localDataMap[s.id]) s.fileDataUrl = localDataMap[s.id]; });
-      writeLocalDB(merged);
-      syncState.status = 'synced';
-      syncState.lastSyncedAt = new Date().toISOString();
+      syncState.status = 'syncing';
+      syncState.lastError = '';
       emitSyncState();
-      return merged;
-    };
 
-    if (isGAS()) {
-      return runGasWithTimeout((done) => {
-        window.google.script.run
-          .withSuccessHandler((res) => {
-            if (res && res.ok && res.db) {
-              done({ ok: true, db: applyRemote(res.db), source: 'gas' });
-            } else {
-              syncState.status = 'idle';
+      const applyRemote = (remoteDb) => {
+        const merged = sanitizeDB(remoteDb);
+        if (gasUrl && !merged.drive.gasWebAppUrl) merged.drive.gasWebAppUrl = gasUrl;
+        const localDataMap = {};
+        loadDB().submissions.forEach((s) => { if (s.fileDataUrl) localDataMap[s.id] = s.fileDataUrl; });
+        merged.submissions.forEach((s) => { if (!s.fileDataUrl && localDataMap[s.id]) s.fileDataUrl = localDataMap[s.id]; });
+        writeLocalDB(merged);
+        syncState.status = 'synced';
+        syncState.syncedFromCloud = true;
+        syncState.lastError = '';
+        syncState.lastSyncedAt = new Date().toISOString();
+        emitSyncState();
+        return merged;
+      };
+
+      if (isGAS()) {
+        const gasRes = await runGasWithTimeout((done) => {
+          window.google.script.run
+            .withSuccessHandler((res) => {
+              if (res && res.ok && res.db) {
+                done({ ok: true, db: applyRemote(res.db), source: 'gas' });
+              } else {
+                const errMsg = (res && res.error) || 'ไม่พบข้อมูลใน Google Sheets';
+                syncState.status = 'idle';
+                syncState.lastError = errMsg;
+                emitSyncState();
+                done({ ok: false, db: loadDB(), error: errMsg });
+              }
+            })
+            .withFailureHandler((err) => {
+              const errMsg = (err && err.message) || 'เชื่อมต่อ Apps Script ไม่สำเร็จ';
+              syncState.status = 'offline';
+              syncState.lastError = errMsg;
               emitSyncState();
-              done({ ok: false, db: localDb });
-            }
-          })
-          .withFailureHandler(() => {
-            syncState.status = 'offline';
-            emitSyncState();
-            done({ ok: false, db: localDb });
-          })
-          .apiLoadDB();
-      }, 8000, { ok: false, db: localDb, timeout: true });
-    }
-
-    if (gasUrl) {
-      try {
-        const resp = await fetchWithTimeout(gasUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-          body: JSON.stringify({ action: 'loadDB' })
-        }, 8000);
-        const res = await resp.json();
-        if (res && res.ok && res.db) {
-          return { ok: true, db: applyRemote(res.db), source: 'cloud' };
+              done({ ok: false, db: loadDB(), error: errMsg });
+            })
+            .apiLoadDB();
+        }, 20000, { ok: false, db: loadDB(), timeout: true, error: 'หมดเวลาเชื่อมต่อ Google Sheets' });
+        if (gasRes && gasRes.timeout) {
+          syncState.status = 'offline';
+          syncState.lastError = gasRes.error;
+          emitSyncState();
         }
-      } catch (_) {}
-    }
-    syncState.status = 'idle';
-    emitSyncState();
-    return { ok: false, db: localDb };
+        return gasRes;
+      }
+
+      if (gasUrl) {
+        const defGasUrl = String((APP_CONFIG.defaultDrive && APP_CONFIG.defaultDrive.gasWebAppUrl) || '').trim();
+        const candidateUrls = [gasUrl];
+        if (defGasUrl && defGasUrl !== gasUrl) candidateUrls.push(defGasUrl);
+
+        let lastErr = '';
+        for (const targetUrl of candidateUrls) {
+          for (let attempt = 0; attempt < 3; attempt++) {
+            // 1) ลองดึงผ่าน POST (รองรับทั้ง Code.gs เวอร์ชันเดิมและเวอร์ชันใหม่)
+            try {
+              const res = await callGasHttpPost(targetUrl, { action: 'loadDB' }, 20000);
+              if (res && res.ok && res.db) {
+                const applied = applyRemote(res.db);
+                if (!applied.drive.gasWebAppUrl) { applied.drive.gasWebAppUrl = targetUrl; writeLocalDB(applied); }
+                return { ok: true, db: applied, source: 'cloud' };
+              }
+              if (res && res.ok && res.db === null) {
+                syncState.status = 'synced';
+                syncState.syncedFromCloud = true;
+                syncState.lastError = '';
+                emitSyncState();
+                return { ok: true, db: loadDB(), source: 'cloud_empty' };
+              }
+              lastErr = (res && res.error) || 'ไม่พบข้อมูลฐานข้อมูล';
+            } catch (err) {
+              lastErr = (err && err.name === 'AbortError')
+                ? 'การเชื่อมต่อ Google Sheets ใช้เวลานานเกินกำหนด'
+                : ((err && err.message) || 'เชื่อมต่อไม่สำเร็จ');
+
+              // 2) หาก POST ล้มเหลว ลองสำรองด้วย GET (?action=loadDB)
+              try {
+                const resGet = await callGasHttpGet(targetUrl, 'loadDB', 20000);
+                if (resGet && resGet.ok && resGet.db) {
+                  const applied = applyRemote(resGet.db);
+                  if (!applied.drive.gasWebAppUrl) { applied.drive.gasWebAppUrl = targetUrl; writeLocalDB(applied); }
+                  return { ok: true, db: applied, source: 'cloud_get' };
+                }
+              } catch (_) {}
+            }
+
+            if (attempt < 2) {
+              await sleep(500 * (attempt + 1));
+            }
+          }
+        }
+        syncState.status = 'offline';
+        syncState.lastError = lastErr || 'ไม่สามารถเชื่อมต่อฐานข้อมูลกลางได้';
+        emitSyncState();
+        return { ok: false, db: loadDB(), error: syncState.lastError };
+      }
+
+      syncState.status = 'idle';
+      emitSyncState();
+      return { ok: false, db: localDb };
+    })().finally(() => {
+      activeSyncPromise = null;
+    });
+
+    activeSyncPromise = task;
+    return task;
   }
 
   /**
@@ -2923,8 +3079,16 @@ window.Store = (function () {
         await drainQueue();
         return;
       }
+      // หากยังไม่เคยซิงค์สำเร็จ (dbVersion === 0 หรือโหลดรอบแรกล้มเหลว) ให้ซิงค์ทันที
+      if (Number(cur.dbVersion || 0) === 0 || !syncState.syncedFromCloud) {
+        const res = await syncFromCloud();
+        if (res && res.ok && typeof onRemoteUpdate === 'function') {
+          onRemoteUpdate(res.db);
+        }
+        return;
+      }
       const srvVer = await checkServerVersion();
-      if (srvVer && srvVer > Number(cur.dbVersion || 0)) {
+      if (srvVer && srvVer !== Number(cur.dbVersion || 0)) {
         const res = await syncFromCloud();
         if (res && res.ok && typeof onRemoteUpdate === 'function') {
           onRemoteUpdate(res.db);
@@ -2932,8 +3096,14 @@ window.Store = (function () {
       }
     }, 25000);
 
-    // เมื่อเน็ตกลับมาออนไลน์ ให้ส่งคิวค้างอัตโนมัติทันที
-    window.addEventListener('online', () => { drainQueue(); });
+    // เมื่อเน็ตกลับมาออนไลน์ ให้ส่งคิวค้างและดึงข้อมูลล่าสุดอัตโนมัติทันที
+    window.addEventListener('online', async () => {
+      await drainQueue();
+      const res = await syncFromCloud();
+      if (res && res.ok && typeof onRemoteUpdate === 'function') {
+        onRemoteUpdate(res.db);
+      }
+    });
 
     // ซิงค์ทันทีเมื่อมีการแก้ไขจากอีกแท็บในเบราว์เซอร์เดียวกัน
     window.addEventListener('storage', (e) => {
@@ -3075,25 +3245,77 @@ window.DriveService = (function () {
     return s;
   }
 
+  const COURSE_FOLDER_TAB_IDS = new Set([
+    'tab_lesson_plan',
+    'tab_syllabus',
+    'tab_media',
+    'tab_grade_report',
+    'tab_exam',
+    'tab_supervision'
+  ]);
+
+  const COURSE_FOLDER_SUBFOLDERS = new Set([
+    '01_แผนการจัดการเรียนรู้',
+    '02_โครงการสอนและโครงสร้างรายวิชา',
+    '03_สื่อนวัตกรรมและเทคโนโลยีการสอน',
+    '04_แบบรายงานผลการเรียน_ปพ5',
+    '05_ข้อสอบและตารางวิเคราะห์ข้อสอบ',
+    '07_บันทึกหลังสอนและนิเทศการสอน'
+  ]);
+
+  function usesCourseCodeFolder(tab) {
+    if (!tab) return false;
+    if (tab.useCourseCodeFolder === true) return true;
+    if (tab.useCourseCodeFolder === false) return false;
+    const id = String(tab.id || '').trim();
+    const sub = String(tab.driveSubfolder || '').trim();
+    return COURSE_FOLDER_TAB_IDS.has(id) || COURSE_FOLDER_SUBFOLDERS.has(sub);
+  }
+
+  function sanitizeSegment(str) {
+    return String(str || '').trim().replace(/[\\/:*?"<>|]/g, '_').replace(/\s+/g, '');
+  }
+
+  function buildDriveFileName(submission, tab) {
+    const origName = String((submission && submission.fileName) || 'academic_document.pdf').trim();
+    if (usesCourseCodeFolder(tab)) {
+      const cc = sanitizeSegment(submission && submission.courseCode);
+      if (cc) {
+        if (origName.toLowerCase().startsWith(cc.toLowerCase() + '_')) return origName;
+        return `${cc}_${origName}`;
+      }
+    }
+    const userPrefix = String((submission && submission.userName) || '').trim().replace(/\s+/g, '_');
+    return userPrefix ? `${userPrefix}_${origName}` : origName;
+  }
+
   /**
    * สร้างเส้นทางโฟลเดอร์ปลายทางตามที่แอดมินตั้งค่าไว้
-   * เช่น: เอกสารกลุ่มบริหารงานวิชาการ_SSWK / 2_2569 / 01_แผนการจัดการเรียนรู้ / วิทยาศาสตร์และเทคโนโลยี
+   * เช่น: เอกสารกลุ่มบริหารงานวิชาการ_SSWK/ภาคเรียน_2_2569/01_แผนการจัดการเรียนรู้/วิทยาศาสตร์และเทคโนโลยี/ว32101
    */
-  function buildFolderPath(db, tab, subjectGroup) {
+  function buildFolderPath(db, tab, subjectGroup, courseCode) {
     const d = db.drive || {};
     const parts = [d.rootFolderName || 'เอกสารกลุ่มบริหารงานวิชาการ'];
-    if (d.autoSubfolderByTerm) parts.push(String(db.term || '').replace('/', '_'));
+    if (d.autoSubfolderByTerm) parts.push('ภาคเรียน_' + String(db.term || '').replace('/', '_'));
     if (d.autoSubfolderByTab && tab) parts.push(tab.driveSubfolder || tab.title);
     if (d.autoSubfolderBySubject && subjectGroup) parts.push(subjectGroup);
+    if (usesCourseCodeFolder(tab)) {
+      const cc = sanitizeSegment(courseCode);
+      parts.push(cc || '<รหัสวิชา>');
+    }
     return parts.filter(Boolean).join('/');
   }
 
-  function buildSubfoldersArray(db, tab, subjectGroup) {
+  function buildSubfoldersArray(db, tab, subjectGroup, courseCode) {
     const d = db.drive || {};
     const parts = [];
     if (d.autoSubfolderByTerm) parts.push('ภาคเรียน_' + String(db.term || '').replace('/', '_'));
     if (d.autoSubfolderByTab && tab) parts.push(tab.driveSubfolder || tab.title);
     if (d.autoSubfolderBySubject && subjectGroup) parts.push(subjectGroup);
+    if (usesCourseCodeFolder(tab)) {
+      const cc = sanitizeSegment(courseCode);
+      parts.push(cc || 'ไม่ระบุรหัสวิชา');
+    }
     return parts.filter(Boolean);
   }
 
@@ -3110,10 +3332,15 @@ window.DriveService = (function () {
     const data = db || Store.loadDB();
     const driveCfg = data.drive || {};
     const targetFolderId = extractFolderId((tab && tab.driveFolderId) || driveCfg.rootFolderId);
-    const folderPath = buildFolderPath(data, tab, submission.subjectGroup);
-    const subfolders = tab && tab.driveFolderId
-      ? (driveCfg.autoSubfolderBySubject ? [submission.subjectGroup] : [])
-      : buildSubfoldersArray(data, tab, submission.subjectGroup);
+    const folderPath = buildFolderPath(data, tab, submission.subjectGroup, submission.courseCode);
+    let subfolders;
+    if (tab && tab.driveFolderId) {
+      subfolders = [];
+      if (driveCfg.autoSubfolderBySubject && submission.subjectGroup) subfolders.push(submission.subjectGroup);
+      if (usesCourseCodeFolder(tab)) subfolders.push(sanitizeSegment(submission.courseCode) || 'ไม่ระบุรหัสวิชา');
+    } else {
+      subfolders = buildSubfoldersArray(data, tab, submission.subjectGroup, submission.courseCode);
+    }
 
     if (!submission.fileDataUrl) {
       return {
@@ -3129,7 +3356,7 @@ window.DriveService = (function () {
       action: 'uploadAcademicFile',
       rootFolderId: targetFolderId,
       subfolders,
-      fileName: `${submission.userName.replace(/\s+/g, '_')}_${submission.fileName}`,
+      fileName: buildDriveFileName(submission, tab),
       mimeType: submission.fileType || 'application/octet-stream',
       dataUrl: submission.fileDataUrl,
       metadata: {
@@ -3265,7 +3492,7 @@ window.DriveService = (function () {
     }
   }
 
-  return { extractFolderId, buildFolderPath, isConfigured, uploadSubmissionFile, testConnection };
+  return { extractFolderId, usesCourseCodeFolder, buildDriveFileName, buildFolderPath, isConfigured, uploadSubmissionFile, testConnection };
 })();
 
 
@@ -3435,6 +3662,69 @@ window.NotifyService = (function () {
   }
 
   /**
+   * ส่งรหัสผ่านใหม่ไปยังอีเมลของผู้ใช้เมื่อผู้ใช้เปลี่ยนหรือรีเซ็ตรหัสผ่าน
+   */
+  async function sendPasswordChangedEmail(user, newPassword, db, opts) {
+    const data = db || Store.loadDB();
+    const emailCfg = Object.assign({}, APP_CONFIG.defaultEmail, data.email || {});
+    const driveCfg = data.drive || {};
+    const toEmail = String((user && user.email) || '').trim();
+
+    if (!toEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(toEmail)) {
+      return { ok: false, status: 'no_email', message: 'ยังไม่ได้ระบุอีเมลในข้อมูลส่วนตัว จึงไม่ได้ส่งรหัสผ่านทางอีเมล' };
+    }
+
+    const payload = {
+      action: 'sendPasswordEmail',
+      userId: (user && user.id) || '',
+      toEmail,
+      recipientName: (user && user.name) || '',
+      newPassword: String(newPassword || ''),
+      isReset: !!(opts && opts.isReset),
+      senderName: emailCfg.senderName || `${data.school.department} ${data.school.name}`,
+      schoolName: data.school.name,
+      department: data.school.department,
+      footerText: data.school.footerText || APP_CONFIG.school.footerText
+    };
+
+    if (Store.isGAS()) {
+      return new Promise((resolve) => {
+        window.google.script.run
+          .withSuccessHandler((res) => {
+            if (res && res.ok) resolve({ ok: true, toEmail, message: res.message || `ส่งรหัสผ่านใหม่ไปยัง ${toEmail} แล้ว` });
+            else resolve({ ok: false, toEmail, message: (res && res.error) || 'ส่งอีเมลแจ้งรหัสผ่านไม่สำเร็จ' });
+          })
+          .withFailureHandler((err) => resolve({ ok: false, toEmail, message: (err && err.message) || 'เชื่อมต่อระบบส่งอีเมลไม่สำเร็จ' }))
+          .apiSendPasswordEmail(payload);
+      });
+    }
+
+    const gasUrl = String((driveCfg && driveCfg.gasWebAppUrl) || (APP_CONFIG.defaultDrive && APP_CONFIG.defaultDrive.gasWebAppUrl) || '').trim();
+    if (!gasUrl) {
+      return { ok: false, toEmail, message: 'ยังไม่ได้ตั้งค่า GAS Web App URL สำหรับส่งอีเมล' };
+    }
+
+    try {
+      const resp = await fetch(gasUrl, {
+        method: 'POST',
+        mode: 'cors',
+        redirect: 'follow',
+        credentials: 'omit',
+        cache: 'no-store',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify(payload)
+      });
+      const res = await resp.json();
+      if (res && res.ok) {
+        return { ok: true, toEmail, message: res.message || `ส่งรหัสผ่านใหม่ไปยัง ${toEmail} แล้ว` };
+      }
+      return { ok: false, toEmail, message: (res && res.error) || 'ส่งอีเมลแจ้งรหัสผ่านไม่สำเร็จ' };
+    } catch (err) {
+      return { ok: false, toEmail, message: 'ส่งอีเมลไม่สำเร็จ: ' + err.message };
+    }
+  }
+
+  /**
    * ทดสอบส่งอีเมลจากหน้าตั้งค่าแอดมิน
    */
   async function sendTestEmail(toEmail, db) {
@@ -3477,7 +3767,7 @@ window.NotifyService = (function () {
     }
   }
 
-  return { isValidOrgEmail, resolveRecipient, statusLabel, notifyEvent, sendTestEmail };
+  return { isValidOrgEmail, resolveRecipient, statusLabel, notifyEvent, sendPasswordChangedEmail, sendTestEmail };
 })();
 
 
@@ -3522,16 +3812,26 @@ window.ViewsCore = (function () {
     return `<footer class="app-footer no-print"><i class="fa-solid fa-graduation-cap"></i>${esc(txt)}</footer>`;
   }
 
+  let loginViewCtrl = null;
+
+  function refreshLoginFromStore() {
+    if (loginViewCtrl && document.getElementById('loginForm')) {
+      loginViewCtrl.refresh();
+    } else if (!Store.getSession().loggedIn) {
+      renderLogin();
+    }
+  }
+
   /**
    * หน้าเข้าสู่ระบบ — แยกแท็บ "ครู / บุคลากร" และแท็บ "ผู้บริหาร" (รองผู้อำนวยการ / ผู้อำนวยการ)
    * โดยนำรองผู้อำนวยการและผู้อำนวยการออกจากระบบครู แต่คงสิทธิ์ผู้บริหารไว้ครบถ้วน
    */
   function renderLogin() {
-    const db = Store.loadDB();
+    let db = Store.loadDB();
     const look = ThemeEngine.getLook();
-    const termInfo = Store.getTermInfo(db);
-    const teacherUsers = Store.getTeachersOnly(db);
-    const execUsers = Store.getExecutivesOnly(db);
+    let termInfo = Store.getTermInfo(db);
+    let teacherUsers = Store.getTeachersOnly(db);
+    let execUsers = Store.getExecutivesOnly(db);
 
     let loginTab = 'teacher'; // 'teacher' | 'exec'
     let selectedUser = teacherUsers[0] || db.users[0];
@@ -3547,13 +3847,13 @@ window.ViewsCore = (function () {
             <div class="tech-scanline"></div>
             <canvas class="tech-bg-canvas" id="loginTechCanvas"></canvas>
             <div class="hero-main">
-              <img class="hero-crest" src="${esc(db.school.crestUrl)}" alt="ตราโรงเรียน" onerror="this.style.display='none'">
-              <h1 class="hero-title">${esc(db.school.department)}</h1>
+              <img class="hero-crest" id="loginHeroCrest" src="${esc(db.school.crestUrl)}" alt="ตราโรงเรียน" onerror="this.style.display='none'">
+              <h1 class="hero-title" id="loginHeroDept">${esc(db.school.department)}</h1>
               <div class="hero-rule"></div>
-              <p class="hero-school">${esc(db.school.name)}</p>
-              <p class="hero-sub">${esc(db.school.subtitle || APP_CONFIG.school.subtitle)}</p>
+              <p class="hero-school" id="loginHeroSchool">${esc(db.school.name)}</p>
+              <p class="hero-sub" id="loginHeroSub">${esc(db.school.subtitle || APP_CONFIG.school.subtitle)}</p>
             </div>
-            <div class="hero-foot">${esc(db.school.affiliation)} · ${esc(termInfo.label)}</div>
+            <div class="hero-foot" id="loginHeroFoot">${esc(db.school.affiliation)} · ${esc(termInfo.label)}</div>
           </section>
 
           <section class="login-panel">
@@ -3564,19 +3864,14 @@ window.ViewsCore = (function () {
               </p>
 
               <div class="login-tabs" id="loginModeTabs" role="tablist">
-                <button type="button" class="login-tab on" data-ltab="teacher" role="tab" aria-selected="true">
+                <button type="button" class="login-tab on" data-ltab="teacher" id="loginTabTeacher" role="tab" aria-selected="true">
                   <i class="fa-solid fa-chalkboard-user"></i>ครู / บุคลากร (${teacherUsers.length})
                 </button>
-                <button type="button" class="login-tab" data-ltab="exec" role="tab" aria-selected="false">
+                <button type="button" class="login-tab" data-ltab="exec" id="loginTabExec" role="tab" aria-selected="false">
                   <i class="fa-solid fa-crown"></i>ผู้บริหาร (${execUsers.length})
                 </button>
               </div>
-              <div id="loginCloudNote" style="margin:-8px 0 14px;font-size:13.5px;color:var(--ink-3);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
-                <span>${Store.hasCloudEndpoint(db)
-                  ? `<i class="fa-solid fa-cloud-check" style="color:var(--ok);margin-right:5px"></i>เชื่อมฐานข้อมูลกลางแล้ว (${db.users.length} คน)`
-                  : `<i class="fa-solid fa-circle-info" style="color:var(--gold);margin-right:5px"></i>ข้อมูลในเครื่องนี้ (${db.users.length} คน) · หากใช้ผ่าน GitHub Pages ให้ตั้งค่า GAS Web App URL ใน <code>js/config.js</code>`}</span>
-                ${Store.hasCloudEndpoint(db) ? `<button type="button" class="lnk" id="loginSyncBtn" style="background:none;border:0;cursor:pointer;font-size:13.5px;padding:0"><i class="fa-solid fa-rotate" style="margin-right:4px"></i>ดึงรายชื่อล่าสุด</button>` : ''}
-              </div>
+              <div id="loginCloudNote" style="margin:-8px 0 14px;font-size:13.5px;color:var(--ink-3);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap"></div>
 
               <form id="loginForm" autocomplete="off">
                 <label class="fld">
@@ -3621,15 +3916,70 @@ window.ViewsCore = (function () {
     const roleGrid = document.getElementById('loginRoleGrid');
     const userLabel = document.getElementById('loginUserLabel');
     const roleLabel = document.getElementById('loginRoleLabel');
+    const cloudNote = document.getElementById('loginCloudNote');
+    const tabTeacherBtn = document.getElementById('loginTabTeacher');
+    const tabExecBtn = document.getElementById('loginTabExec');
 
-    function populateUsersForTab() {
+    function isInitialLoading() {
+      const st = Store.getSyncState();
+      return Store.hasCloudEndpoint(db) && st.status === 'syncing' && !st.syncedFromCloud && db.users.length <= 1;
+    }
+
+    function renderCloudNote() {
+      const st = Store.getSyncState();
+      if (!Store.hasCloudEndpoint(db)) {
+        cloudNote.innerHTML = `<span><i class="fa-solid fa-circle-info" style="color:var(--gold);margin-right:5px"></i>ข้อมูลในเครื่องนี้ (${db.users.length} คน) · หากใช้ผ่าน GitHub Pages ให้ตั้งค่า GAS Web App URL ใน <code>js/config.js</code></span>`;
+        return;
+      }
+
+      if (st.status === 'syncing') {
+        cloudNote.innerHTML = `
+          <span style="color:var(--brand);font-weight:600"><i class="fa-solid fa-rotate fa-spin" style="margin-right:6px"></i>กำลังโหลดรายชื่อผู้ใช้จากฐานข้อมูลกลาง...</span>`;
+        return;
+      }
+
+      if (st.status === 'offline' && !st.syncedFromCloud) {
+        cloudNote.innerHTML = `
+          <span style="color:var(--red)"><i class="fa-solid fa-triangle-exclamation" style="margin-right:5px"></i>ดึงรายชื่อจากฐานข้อมูลกลางไม่สำเร็จ${st.lastError ? ': ' + esc(st.lastError) : ''}</span>
+          <button type="button" class="lnk" id="loginSyncBtn" style="background:none;border:0;cursor:pointer;font-size:13.5px;padding:0;font-weight:600"><i class="fa-solid fa-rotate" style="margin-right:4px"></i>ลองดึงรายชื่อใหม่</button>`;
+      } else {
+        cloudNote.innerHTML = `
+          <span><i class="fa-solid fa-cloud-check" style="color:var(--ok);margin-right:5px"></i>เชื่อมฐานข้อมูลกลางแล้ว (${db.users.length} คน)</span>
+          <button type="button" class="lnk" id="loginSyncBtn" style="background:none;border:0;cursor:pointer;font-size:13.5px;padding:0"><i class="fa-solid fa-rotate" style="margin-right:4px"></i>ดึงรายชื่อล่าสุด</button>`;
+      }
+
+      const btn = document.getElementById('loginSyncBtn');
+      if (btn) {
+        btn.addEventListener('click', async () => {
+          btn.disabled = true;
+          btn.innerHTML = '<i class="fa-solid fa-rotate fa-spin" style="margin-right:4px"></i>กำลังดึงรายชื่อ...';
+          const res = await Store.syncFromCloud({ force: true });
+          refreshFromLatestDB();
+          if (res && res.ok) {
+            Utils.toast(`อัปเดตรายชื่อล่าสุดแล้ว (${res.db.users.length} คน)`);
+          } else {
+            Utils.toast('ไม่สามารถดึงรายชื่อจาก Google Sheets ได้' + (res && res.error ? ': ' + res.error : ''), 4500);
+          }
+        });
+      }
+    }
+
+    function populateUsersForTab(preserveSelectedId) {
       const list = loginTab === 'exec' ? execUsers : teacherUsers;
+      const loadingFirst = isInitialLoading();
       userLabel.textContent = loginTab === 'exec'
         ? 'เลือกผู้บริหาร (ผู้อำนวยการ / รองผู้อำนวยการ)'
         : 'เลือกชื่อครู / บุคลากร (หัวหน้ากลุ่มสาระฯ / หัวหน้างานวิชาการ / ครู)';
       roleLabel.textContent = loginTab === 'exec'
         ? 'สิทธิ์การเข้าใช้งานผู้บริหาร (พิจารณาและลงนามอนุมัติงานวิชาการ)'
         : 'เลือกบทบาทที่ต้องการเข้าใช้งาน (ตามสิทธิ์ที่แอดมินกำหนด)';
+
+      if (loadingFirst) {
+        sel.innerHTML = '<option value="">กำลังโหลดรายชื่อทั้งหมดจากฐานข้อมูลกลาง กรุณารอสักครู่...</option>';
+        roleGrid.innerHTML = '<div class="hint"><i class="fa-solid fa-rotate fa-spin" style="margin-right:6px;color:var(--brand)"></i>กำลังซิงค์รายชื่อครูและผู้บริหารจาก Google Sheets...</div>';
+        selectedUser = null;
+        return;
+      }
 
       if (!list.length) {
         sel.innerHTML = '<option value="">ไม่พบรายชื่อในกลุ่มนี้</option>';
@@ -3645,8 +3995,12 @@ window.ViewsCore = (function () {
         return `<option value="${esc(u.id)}">${esc(u.name)} — ${loginTab === 'exec' ? esc(u.position) : esc(u.subjectGroup) + (extra ? ' [' + esc(extra) + ']' : '')}</option>`;
       }).join('');
 
-      selectedUser = list[0];
-      selectedRole = selectedUser.roles[0];
+      const kept = preserveSelectedId && list.find((u) => u.id === preserveSelectedId);
+      selectedUser = kept || list[0];
+      sel.value = selectedUser.id;
+      if (!kept || !selectedUser.roles.includes(selectedRole)) {
+        selectedRole = selectedUser.roles[0];
+      }
       renderAllowedRoles();
     }
 
@@ -3666,7 +4020,44 @@ window.ViewsCore = (function () {
           </button>`;
       }).join('');
     }
-    populateUsersForTab();
+
+    function refreshFromLatestDB() {
+      const prevSelectedId = sel.value;
+      db = Store.loadDB();
+      termInfo = Store.getTermInfo(db);
+      teacherUsers = Store.getTeachersOnly(db);
+      execUsers = Store.getExecutivesOnly(db);
+
+      const loadingFirst = isInitialLoading();
+      tabTeacherBtn.innerHTML = `<i class="fa-solid fa-chalkboard-user"></i>ครู / บุคลากร (${loadingFirst ? '...' : teacherUsers.length})`;
+      tabExecBtn.innerHTML = `<i class="fa-solid fa-crown"></i>ผู้บริหาร (${loadingFirst ? '...' : execUsers.length})`;
+
+      const crestEl = document.getElementById('loginHeroCrest');
+      if (crestEl && db.school.crestUrl && crestEl.getAttribute('src') !== db.school.crestUrl) {
+        crestEl.src = db.school.crestUrl;
+        crestEl.style.display = '';
+      }
+      const deptEl = document.getElementById('loginHeroDept');
+      if (deptEl) deptEl.textContent = db.school.department;
+      const schoolEl = document.getElementById('loginHeroSchool');
+      if (schoolEl) schoolEl.textContent = db.school.name;
+      const subEl = document.getElementById('loginHeroSub');
+      if (subEl) subEl.textContent = db.school.subtitle || APP_CONFIG.school.subtitle;
+      const footEl = document.getElementById('loginHeroFoot');
+      if (footEl) footEl.textContent = `${db.school.affiliation} · ${termInfo.label}`;
+
+      renderCloudNote();
+      populateUsersForTab(prevSelectedId);
+    }
+
+    loginViewCtrl = { refresh: refreshFromLatestDB };
+    refreshFromLatestDB();
+
+    // หากเปิดหน้า Login แล้วยังไม่เคยซิงค์จากคลาวด์ในรอบนี้ ให้เริ่มซิงค์ทันที
+    const curSync = Store.getSyncState();
+    if (Store.hasCloudEndpoint(db) && !curSync.syncedFromCloud && curSync.status !== 'syncing') {
+      Store.syncFromCloud().then(() => refreshFromLatestDB()).catch(() => refreshFromLatestDB());
+    }
 
     document.getElementById('loginModeTabs').addEventListener('click', (e) => {
       const btn = e.target.closest('.login-tab');
@@ -3697,21 +4088,6 @@ window.ViewsCore = (function () {
       this.innerHTML = show ? '<i class="fa-regular fa-eye-slash"></i>' : '<i class="fa-regular fa-eye"></i>';
     });
 
-    const loginSyncBtn = document.getElementById('loginSyncBtn');
-    if (loginSyncBtn) {
-      loginSyncBtn.addEventListener('click', async () => {
-        loginSyncBtn.textContent = 'กำลังดึงรายชื่อ...';
-        const res = await Store.syncFromCloud();
-        if (res && res.ok) {
-          Utils.toast(`อัปเดตรายชื่อล่าสุดแล้ว (${res.db.users.length} คน)`);
-          renderLogin();
-        } else {
-          Utils.toast('ไม่สามารถดึงรายชื่อจาก Google Sheets ได้');
-          loginSyncBtn.innerHTML = '<i class="fa-solid fa-rotate" style="margin-right:4px"></i>ดึงรายชื่อล่าสุด';
-        }
-      });
-    }
-
     // เริ่มต้นแอนิเมชันพื้นหลังเทคโนโลยีบนหน้าแรก
     Utils.startTechBgAnimation(document.getElementById('loginTechCanvas'), { count: 48, speed: 0.45, linkDist: 145 });
 
@@ -3731,7 +4107,10 @@ window.ViewsCore = (function () {
 
     document.getElementById('loginForm').addEventListener('submit', (e) => {
       e.preventDefault();
-      if (!selectedUser) return;
+      if (!selectedUser) {
+        Utils.toast('กำลังโหลดรายชื่อผู้ใช้ กรุณารอสักครู่แล้วลองใหม่อีกครั้ง');
+        return;
+      }
       const pw = e.target.pw.value.trim();
       if (!pw) {
         Utils.toast('กรุณากรอกรหัสผ่านก่อนเข้าสู่ระบบ');
@@ -3743,6 +4122,7 @@ window.ViewsCore = (function () {
         if (pwIn) { pwIn.value = ''; pwIn.focus(); }
         return;
       }
+      loginViewCtrl = null;
       Store.setSession({ userId: selectedUser.id, activeRole: selectedRole, loggedIn: true });
       Utils.toast(`เข้าสู่ระบบในฐานะ ${roleInfo(selectedRole).label} (${selectedUser.name})`);
       App.go('dash');
@@ -4279,7 +4659,10 @@ window.ViewsCore = (function () {
                         <div style="font-size:12.5px;color:var(--ink-3)">${esc(s.userName)} · ${esc(s.tabTitle)}</div>
                       </td>
                       <td>${statusBadge(s.status)}<div style="margin-top:4px">${driveBadge(s)}</div></td>
-                      <td style="white-space:nowrap"><button class="btn ghost sm" onclick="App.openDocumentReader('${esc(s.id)}')"><i class="fa-solid fa-book-open-reader"></i>เปิดอ่าน</button></td>
+                      <td style="white-space:nowrap">
+                        <button class="btn ghost sm" onclick="App.openDocumentReader('${esc(s.id)}')"><i class="fa-solid fa-book-open-reader"></i>เปิดอ่าน</button>
+                        ${Store.hasRole(user, 'admin') ? `<button class="btn danger sm" data-dash-del="${esc(s.id)}" title="ลบรายการ (ไม่แจ้งผู้ส่ง)" aria-label="ลบรายการ"><i class="fa-solid fa-minus"></i>ลบ</button>` : ''}
+                      </td>
                     </tr>
                   `).join('')}
                 </tbody>
@@ -4289,6 +4672,15 @@ window.ViewsCore = (function () {
         </div>
       </div>
     `;
+    el.querySelectorAll('[data-dash-del]').forEach((b) => b.addEventListener('click', async () => {
+      const target = scopeSubs.find((x) => x.id === b.dataset.dashDel);
+      const title = target ? target.title : 'รายการนี้';
+      if (!confirm(`ยืนยันการลบเอกสาร "${title}" และลบไฟล์งานออกจาก Google Drive ใช่หรือไม่?\n(ระบบจะลบข้อมูลและไฟล์งานออกทันทีโดยไม่แจ้งเตือนผู้ส่ง)`)) return;
+      b.disabled = true;
+      await Store.mutate('deleteSubmission', { id: b.dataset.dashDel, driveFileId: (target && target.driveFileId) || '', deleteDriveFile: true });
+      Utils.toast('ลบรายการและไฟล์งานเรียบร้อยแล้ว (ไม่ได้แจ้งเตือนผู้ส่ง)');
+      renderDash();
+    }));
     Utils.startTechBgAnimation(document.getElementById('dashTechCanvas'), { count: 24, speed: 0.32, linkDist: 120 });
   }
 
@@ -4339,7 +4731,7 @@ window.ViewsCore = (function () {
     `;
   }
 
-  return { roleInfo, statusBadge, driveBadge, footerHtml, renderLogin, renderShell, renderDash, renderTasks };
+  return { roleInfo, statusBadge, driveBadge, footerHtml, renderLogin, refreshLoginFromStore, renderShell, renderDash, renderTasks };
 })();
 
 
@@ -4446,9 +4838,22 @@ window.ViewsAcademic = (function () {
         ${sub.driveFileUrl ? `<a class="btn ghost sm" href="${esc(sub.driveFileUrl)}" target="_blank" rel="noopener"><i class="fa-brands fa-google-drive"></i>เปิดใน Drive</a>` : ''}
         ${sub.fileDataUrl ? `<a class="btn ghost sm" href="${sub.fileDataUrl}" download="${esc(sub.fileName)}"><i class="fa-solid fa-download"></i>ดาวน์โหลดไฟล์</a>` : ''}
         ${sub.externalLink ? `<a class="btn ghost sm" href="${esc(sub.externalLink)}" target="_blank" rel="noopener"><i class="fa-solid fa-link"></i>เปิดลิงก์แนบ</a>` : ''}
+        ${Store.hasRole(Store.getCurrentUser(db), 'admin') ? `<button class="btn danger sm" id="modalAdminDelSub"><i class="fa-solid fa-minus"></i>ลบรายการ</button>` : ''}
         <button class="btn ghost sm" onclick="Utils.closeModal()">ปิด</button>
       </div>
     `);
+
+    const modalDelBtn = document.getElementById('modalAdminDelSub');
+    if (modalDelBtn) {
+      modalDelBtn.addEventListener('click', async () => {
+        if (!confirm(`ยืนยันการลบเอกสาร "${sub.title}" และลบไฟล์งานออกจาก Google Drive ใช่หรือไม่?\n(ระบบจะลบข้อมูลและไฟล์งานออกทันทีโดยไม่แจ้งเตือนผู้ส่ง)`)) return;
+        modalDelBtn.disabled = true;
+        await Store.mutate('deleteSubmission', { id: sub.id, driveFileId: sub.driveFileId || '', deleteDriveFile: true });
+        Utils.closeModal();
+        Utils.toast('ลบรายการและไฟล์งานเรียบร้อยแล้ว (ไม่ได้แจ้งเตือนผู้ส่ง)');
+        App.reloadCurrent();
+      });
+    }
   }
 
   function renderTab(params) {
@@ -4465,7 +4870,8 @@ window.ViewsAcademic = (function () {
     }
 
     const el = ViewsCore.renderShell('tab:' + tab.id, tab.title);
-    const folderPath = DriveService.buildFolderPath(db, tab, user.subjectGroup);
+    const needsCourseCode = DriveService.usesCourseCodeFolder(tab);
+    const folderPath = DriveService.buildFolderPath(db, tab, user.subjectGroup, '');
     const driveReady = DriveService.isConfigured(db, tab);
     const maxMB = (db.drive && db.drive.maxFileSizeMB) || 10;
     const isExecOnly = Store.isExecutive(user);
@@ -4487,7 +4893,7 @@ window.ViewsAcademic = (function () {
         <div class="note-box" style="background:${driveReady ? 'var(--ok-l)' : 'var(--blue-l)'};color:${driveReady ? 'var(--ok)' : 'var(--blue)'};display:flex;gap:10px;align-items:center;flex-wrap:wrap;justify-content:space-between">
           <div>
             <i class="fa-brands fa-google-drive" style="margin-right:6px"></i>
-            <b>ปลายทาง Google Drive:</b> <code>${esc(folderPath)}</code>
+            <b>ปลายทาง Google Drive:</b> <code id="acadFolderPreview">${esc(folderPath)}</code>
             ${tab.dueDate ? ` · <b>กำหนดส่ง:</b> ${thaiDateFull(tab.dueDate)}` : ''}
           </div>
           <span>${driveReady ? '<i class="fa-solid fa-circle-check"></i> เชื่อมต่อ Drive พร้อมอัปโหลดอัตโนมัติ' : 'ตั้งค่า Folder ID + Web App URL ในเมนูแอดมินเพื่อซิงค์เข้า Drive จริง'}</span>
@@ -4495,8 +4901,8 @@ window.ViewsAcademic = (function () {
 
         <form id="acadSubForm">
           <div class="row c3">
-            <label class="fld"><span class="lb">รหัสวิชา (ถ้ามี)</span>
-              <input class="inp" name="courseCode" placeholder="เช่น ว32101">
+            <label class="fld"><span class="lb">${needsCourseCode ? 'รหัสวิชา * (ใช้สร้างโฟลเดอร์และชื่อไฟล์ใน Drive)' : 'รหัสวิชา (ถ้ามี)'}</span>
+              <input class="inp" name="courseCode" id="acadCourseCode" placeholder="เช่น ว32101" ${needsCourseCode ? 'required' : ''}>
             </label>
             <label class="fld"><span class="lb">ชื่อรายวิชา / งาน</span>
               <input class="inp" name="courseName" placeholder="เช่น วิทยาการคำนวณ 2">
@@ -4569,6 +4975,22 @@ window.ViewsAcademic = (function () {
       </div>
     `;
 
+    const subForm = document.getElementById('acadSubForm');
+    function updateDrivePreview() {
+      if (!subForm) return;
+      const previewEl = document.getElementById('acadFolderPreview');
+      const ccVal = subForm.courseCode ? subForm.courseCode.value.trim() : '';
+      const sgVal = subForm.subjectGroup ? subForm.subjectGroup.value : user.subjectGroup;
+      if (previewEl) {
+        previewEl.textContent = DriveService.buildFolderPath(Store.loadDB(), tab, sgVal, ccVal);
+      }
+      const fnEl = document.getElementById('acadFileName');
+      if (fnEl && pickedFile) {
+        const driveName = DriveService.buildDriveFileName({ fileName: pickedFile.name, courseCode: ccVal, userName: user.name }, tab);
+        fnEl.textContent = `เลือกไฟล์แล้ว: ${pickedFile.name} (${(pickedFile.size / 1024).toFixed(0)} KB) → ชื่อไฟล์ใน Drive: ${driveName}`;
+      }
+    }
+
     const fileIn = document.getElementById('acadFileInput');
     if (fileIn) fileIn.addEventListener('change', async (e) => {
       const f = e.target.files[0];
@@ -4584,13 +5006,22 @@ window.ViewsAcademic = (function () {
         type: f.type || 'application/octet-stream',
         dataUrl: await Utils.readFileAsDataURL(f)
       };
-      document.getElementById('acadFileName').textContent = `เลือกไฟล์แล้ว: ${f.name} (${(f.size / 1024).toFixed(0)} KB)`;
+      updateDrivePreview();
     });
 
-    const subForm = document.getElementById('acadSubForm');
+    if (subForm) {
+      if (subForm.courseCode) subForm.courseCode.addEventListener('input', updateDrivePreview);
+      if (subForm.subjectGroup) subForm.subjectGroup.addEventListener('change', updateDrivePreview);
+    }
+
     if (subForm) subForm.addEventListener('submit', async (e) => {
       e.preventDefault();
       const f = e.target;
+      if (needsCourseCode && !f.courseCode.value.trim()) {
+        Utils.toast('กรุณาระบุรหัสวิชา (ใช้สร้างโฟลเดอร์ย่อยและชื่อไฟล์ใน Google Drive)');
+        if (f.courseCode) f.courseCode.focus();
+        return;
+      }
       if (!pickedFile && !f.externalLink.value.trim()) {
         Utils.toast('กรุณาเลือกไฟล์เอกสาร หรือระบุลิงก์เอกสารอย่างน้อย 1 อย่าง');
         return;
@@ -4621,7 +5052,7 @@ window.ViewsAcademic = (function () {
         driveStatus: 'local',
         driveFileId: '',
         driveFileUrl: '',
-        driveFolderPath: DriveService.buildFolderPath(cur, tab, f.subjectGroup.value),
+        driveFolderPath: DriveService.buildFolderPath(cur, tab, f.subjectGroup.value, f.courseCode.value.trim()),
         status: tab.requireApproval === false ? 'approved' : 'submitted',
         submittedAt: new Date().toISOString(),
         reviews: []
@@ -4693,7 +5124,9 @@ window.ViewsAcademic = (function () {
                     <button class="btn sm" data-read="${esc(s.id)}"><i class="fa-solid fa-book-open-reader"></i>เปิดอ่าน</button>
                     <button class="btn ghost sm" data-detail="${esc(s.id)}">สถานะ</button>
                     ${s.driveStatus !== 'synced' && s.fileDataUrl && DriveService.isConfigured(db, tab) ? `<button class="btn ghost sm" data-sync="${esc(s.id)}" title="ซิงค์ขึ้น Google Drive"><i class="fa-brands fa-google-drive"></i></button>` : ''}
-                    ${(s.userId === user.id || Store.hasRole(user, 'admin')) && s.status !== 'approved' ? `<button class="btn ghost sm" data-del="${esc(s.id)}" title="ลบ"><i class="fa-solid fa-trash"></i></button>` : ''}
+                    ${Store.hasRole(user, 'admin')
+                      ? `<button class="btn danger sm" data-del="${esc(s.id)}" title="ลบรายการ (ไม่แจ้งผู้ส่ง)" aria-label="ลบรายการ"><i class="fa-solid fa-minus"></i>ลบ</button>`
+                      : (s.userId === user.id && s.status !== 'approved' ? `<button class="btn ghost sm" data-del="${esc(s.id)}" title="ลบ"><i class="fa-solid fa-trash"></i></button>` : '')}
                   </td>
                 </tr>
               `).join('')}
@@ -4720,9 +5153,16 @@ window.ViewsAcademic = (function () {
         renderTab({ id: tab.id });
       }));
       box.querySelectorAll('[data-del]').forEach((b) => b.addEventListener('click', async () => {
-        if (!confirm('ต้องการลบเอกสารรายการนี้ใช่หรือไม่?')) return;
-        await Store.mutate('deleteSubmission', { id: b.dataset.del });
-        Utils.toast('ลบรายการเรียบร้อยแล้ว');
+        const isAdmin = Store.hasRole(user, 'admin');
+        const target = visibleSubs.find((x) => x.id === b.dataset.del);
+        const title = target ? target.title : 'รายการนี้';
+        const msg = isAdmin
+          ? `ยืนยันการลบเอกสาร "${title}" และลบไฟล์งานออกจาก Google Drive ใช่หรือไม่?\n(ระบบจะลบข้อมูลและไฟล์งานออกทันทีโดยไม่แจ้งเตือนผู้ส่ง)`
+          : `ต้องการลบเอกสาร "${title}" และลบไฟล์งานออกจาก Google Drive ใช่หรือไม่?`;
+        if (!confirm(msg)) return;
+        b.disabled = true;
+        await Store.mutate('deleteSubmission', { id: b.dataset.del, driveFileId: (target && target.driveFileId) || '', deleteDriveFile: true });
+        Utils.toast(isAdmin ? 'ลบรายการและไฟล์งานเรียบร้อยแล้ว (ไม่ได้แจ้งเตือนผู้ส่ง)' : 'ลบรายการและไฟล์งานเรียบร้อยแล้ว');
         renderTab({ id: tab.id });
       }));
     }
@@ -4873,6 +5313,7 @@ window.ViewsReview = (function () {
                     <td style="white-space:nowrap">
                       <button class="btn ghost sm" data-read="${esc(s.id)}"><i class="fa-solid fa-book-open-reader"></i>เปิดอ่าน</button>
                       ${actionable ? `<button class="btn sm" data-act="${esc(s.id)}">${esc(actionLabelFor(activeRole))}</button>` : ''}
+                      ${Store.hasRole(user, 'admin') ? `<button class="btn danger sm" data-del="${esc(s.id)}" title="ลบรายการ (ไม่แจ้งผู้ส่ง)" aria-label="ลบรายการ"><i class="fa-solid fa-minus"></i>ลบ</button>` : ''}
                     </td>
                   </tr>`;
               }).join('')}
@@ -4882,6 +5323,15 @@ window.ViewsReview = (function () {
 
       box.querySelectorAll('[data-read]').forEach((b) => b.addEventListener('click', () => App.openDocumentReader(b.dataset.read)));
       box.querySelectorAll('[data-act]').forEach((b) => b.addEventListener('click', () => openReviewModal(b.dataset.act)));
+      box.querySelectorAll('[data-del]').forEach((b) => b.addEventListener('click', async () => {
+        const target = scoped.find((x) => x.id === b.dataset.del);
+        const title = target ? target.title : 'รายการนี้';
+        if (!confirm(`ยืนยันการลบเอกสาร "${title}" และลบไฟล์งานออกจาก Google Drive ใช่หรือไม่?\n(ระบบจะลบข้อมูลและไฟล์งานออกทันทีโดยไม่แจ้งเตือนผู้ส่ง)`)) return;
+        b.disabled = true;
+        await Store.mutate('deleteSubmission', { id: b.dataset.del, driveFileId: (target && target.driveFileId) || '', deleteDriveFile: true });
+        Utils.toast('ลบรายการและไฟล์งานเรียบร้อยแล้ว (ไม่ได้แจ้งเตือนผู้ส่ง)');
+        renderReviewQueue();
+      }));
     }
 
     function openReviewModal(subId) {
@@ -5520,7 +5970,7 @@ window.ViewsSettings = (function () {
       <div class="note-box" style="background:var(--blue-l);color:var(--blue)">
         <b>หลักการทำงานของการเก็บไฟล์อัตโนมัติเข้า Google Drive:</b><br>
         เมื่อครูอัปโหลดไฟล์ในแท็บใดก็ตาม ระบบจะส่งไฟล์ไปยังโฟลเดอร์ Google Drive ปลายทาง พร้อมสร้างโฟลเดอร์ย่อยแยกตาม
-        <b>ภาคเรียน → หัวข้อแท็บ → กลุ่มสาระการเรียนรู้</b> ให้อัตโนมัติ (รองรับทั้งโหมดรันใน Google Apps Script และโหมดเว็บแยกผ่าน GAS Web App URL)
+        <b>ภาคเรียน → หัวข้อแท็บ → กลุ่มสาระการเรียนรู้</b> อัตโนมัติ (และสำหรับแท็บงานรายวิชาทั้ง 6 แท็บ ได้แก่ 01, 02, 03, 04, 05, 07 จะสร้างชั้นที่ 4 ตาม <b>รหัสวิชา</b> พร้อมตั้งชื่อไฟล์เป็น <code>รหัสวิชา_ชื่อไฟล์</code> ให้อัตโนมัติ)
       </div>
 
       ${!Store.isGAS() ? `
@@ -6023,17 +6473,17 @@ window.ViewsSettings = (function () {
       const target = db.users.find((x) => x.id === b.dataset.editU);
       if (target) openUserModal(target);
     }));
-    box.querySelectorAll('[data-rstpw-u]').forEach((b) => b.addEventListener('click', () => {
+    box.querySelectorAll('[data-rstpw-u]').forEach((b) => b.addEventListener('click', async () => {
       const target = db.users.find((x) => x.id === b.dataset.rstpwU);
       if (!target || !confirm(`รีเซ็ตรหัสผ่านของ "${target.name}" กลับเป็นรหัสผ่านเริ่มต้นของโรงเรียนใช่หรือไม่?`)) return;
-      Store.mutate('updateUserPassword', { id: target.id, password: '' });
+      await Store.mutate('updateUserPassword', { id: target.id, password: '' });
       Utils.okPop();
       Utils.toast(`รีเซ็ตรหัสผ่านของ ${target.name} เรียบร้อยแล้ว`);
     }));
-    box.querySelectorAll('[data-del-u]').forEach((b) => b.addEventListener('click', () => {
+    box.querySelectorAll('[data-del-u]').forEach((b) => b.addEventListener('click', async () => {
       const target = db.users.find((x) => x.id === b.dataset.delU);
       if (!target || !confirm(`ต้องการลบผู้ใช้งาน "${target.name}" ใช่หรือไม่?`)) return;
-      Store.mutate('deleteUser', { id: b.dataset.delU });
+      await Store.mutate('deleteUser', { id: b.dataset.delU });
       Utils.toast('ลบผู้ใช้งานเรียบร้อยแล้ว');
       renderSettings({ sub: 'users' });
     }));
@@ -6083,6 +6533,7 @@ window.ViewsSettings = (function () {
 
       <div class="card">
         <h2>เปลี่ยนรหัสผ่าน</h2>
+        <p class="sub">เมื่อเปลี่ยนรหัสผ่าน ระบบจะส่งรหัสผ่านใหม่ไปยังอีเมลของท่าน (${user.email ? `<b>${esc(user.email)}</b>` : '<span style="color:var(--red)">ยังไม่ได้ระบุอีเมล — กรุณากรอกอีเมลด้านบนและบันทึกก่อน</span>'}) โดยอัตโนมัติ</p>
         <form id="pwF">
           <div class="row c3">
             <label class="fld"><span class="lb">รหัสผ่านปัจจุบัน</span><input class="inp" type="password" name="old" required></label>
@@ -6121,19 +6572,40 @@ window.ViewsSettings = (function () {
       renderProfile();
     });
 
-    document.getElementById('pwF').addEventListener('submit', (e) => {
+    document.getElementById('pwF').addEventListener('submit', async (e) => {
       e.preventDefault();
       const f = e.target;
       if (!Store.verifyPassword(user, f.old.value, db)) { Utils.toast('รหัสผ่านปัจจุบันไม่ถูกต้อง'); return; }
       if (f.n1.value !== f.n2.value) { Utils.toast('รหัสผ่านใหม่ไม่ตรงกัน'); return; }
-      Store.mutate('updateUserPassword', { id: user.id, password: f.n1.value });
+      const submitBtn = f.querySelector('button[type="submit"]');
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i>กำลังเปลี่ยนรหัสผ่านและส่งอีเมล...';
+      }
+      const newPw = f.n1.value;
+      await Store.mutate('updateUserPassword', { id: user.id, password: newPw });
+      const freshDb = Store.loadDB();
+      const freshUser = Store.getCurrentUser(freshDb) || user;
+      const mailRes = await NotifyService.sendPasswordChangedEmail(freshUser, newPw, freshDb, { isReset: false });
       Utils.okPop();
-      Utils.toast('เปลี่ยนรหัสผ่านเรียบร้อยแล้ว');
+      Utils.toast(mailRes && mailRes.ok
+        ? `เปลี่ยนรหัสผ่านเรียบร้อยแล้ว · ${mailRes.message}`
+        : `เปลี่ยนรหัสผ่านเรียบร้อยแล้ว (${(mailRes && mailRes.message) || 'ไม่สามารถส่งอีเมลได้'})`, 5000);
       renderProfile();
     });
-    document.getElementById('pwBack').addEventListener('click', () => {
-      Store.mutate('updateUserPassword', { id: user.id, password: '' });
-      Utils.toast('กลับไปใช้รหัสผ่านกลางเรียบร้อยแล้ว');
+    document.getElementById('pwBack').addEventListener('click', async () => {
+      const btn = document.getElementById('pwBack');
+      if (btn) btn.disabled = true;
+      await Store.mutate('updateUserPassword', { id: user.id, password: '' });
+      const freshDb = Store.loadDB();
+      const freshUser = Store.getCurrentUser(freshDb) || user;
+      const defPw = (freshDb.school && freshDb.school.defaultPasscode) || APP_CONFIG.school.defaultPasscode;
+      const mailRes = await NotifyService.sendPasswordChangedEmail(freshUser, defPw, freshDb, { isReset: true });
+      Utils.okPop();
+      Utils.toast(mailRes && mailRes.ok
+        ? `กลับไปใช้รหัสผ่านกลางแล้ว · ${mailRes.message}`
+        : 'กลับไปใช้รหัสผ่านกลางเรียบร้อยแล้ว', 4500);
+      renderProfile();
     });
   }
 
@@ -6488,12 +6960,10 @@ window.App = (function () {
     }
   }
 
-  function safeRefreshAfterRemoteSync() {
+  function safeRefreshAfterRemoteSync(forceLoginRefresh) {
     const activeTag = document.activeElement && document.activeElement.tagName;
     const isTyping = ['INPUT', 'TEXTAREA', 'SELECT'].includes(activeTag);
     const modalOpen = !!(document.getElementById('modalRoot') && document.getElementById('modalRoot').innerHTML.trim());
-    const pwIn = document.getElementById('loginPwInput');
-    const hasTypedPw = !!(pwIn && pwIn.value);
 
     if (Store.getSession().loggedIn) {
       if (isTyping || modalOpen) {
@@ -6501,9 +6971,14 @@ window.App = (function () {
       } else {
         reloadCurrent();
       }
-    } else if (!hasTypedPw && !modalOpen) {
-      // อัปเดตรายชื่อครู/ผู้บริหารในหน้า Login อัตโนมัติเมื่อซิงค์จาก Google Sheets เสร็จ
-      ViewsCore.renderLogin();
+    } else if (!modalOpen) {
+      // อัปเดตรายชื่อครู/ผู้บริหารในหน้า Login ทันทีเมื่อซิงค์จาก Google Sheets เสร็จ
+      // โดยคงแท็บและรหัสผ่านที่ผู้ใช้อาจกำลังกรอกไว้ (ไม่รีเซ็ตหาย)
+      if (typeof ViewsCore.refreshLoginFromStore === 'function') {
+        ViewsCore.refreshLoginFromStore();
+      } else if (forceLoginRefresh) {
+        ViewsCore.renderLogin();
+      }
     }
   }
 
@@ -6512,16 +6987,24 @@ window.App = (function () {
     booted = true;
     try {
       ThemeEngine.applyLook();
-      // 1) แสดงหน้าแรกทันที (< 50ms) ไม่ต้องรอเครือข่ายหรือ Google Sheets เพื่อไม่ให้ค้างที่หน้าโหลด
+
+      // 1) เริ่มซิงค์ข้อมูลล่าสุดจาก Google Sheets ทันที (ให้สถานะเป็น syncing ก่อน render หน้าแรก
+      //    เพื่อไม่ให้แสดงข้อความเท็จว่า "เชื่อมฐานข้อมูลกลางแล้ว (1 คน)" ระหว่างกำลังดึงรายชื่อ)
+      const initialSync = Store.hasCloudEndpoint()
+        ? Store.syncFromCloud().then((res) => {
+            safeRefreshAfterRemoteSync(true);
+            return res;
+          }).catch(() => {
+            safeRefreshAfterRemoteSync(true);
+          })
+        : null;
+
+      // 2) แสดงหน้าแรกทันที (< 50ms) ไม่ค้างหน้าโหลด
       renderInitialScreen();
 
-      // 2) ซิงค์ข้อมูลล่าสุดจาก Google Sheets แบบเบื้องหลัง (Non-blocking พร้อม Timeout 8 วินาที)
-      Store.syncFromCloud().then((res) => {
-        if (res && res.ok) safeRefreshAfterRemoteSync();
-      }).catch(() => {});
-
       // 3) เปิดระบบซิงค์อัตโนมัติสำหรับใช้งานพร้อมกันหลายคน (เช็กเวอร์ชันทุก 25 วินาที + ซิงค์ข้ามแท็บ)
-      Store.startAutoSync(safeRefreshAfterRemoteSync);
+      Store.startAutoSync(() => safeRefreshAfterRemoteSync(false));
+      void initialSync;
     } catch (err) {
       console.error('Init error:', err);
       try { ViewsCore.renderLogin(); } catch (_) {}

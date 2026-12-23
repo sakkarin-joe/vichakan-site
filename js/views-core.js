@@ -39,16 +39,26 @@ window.ViewsCore = (function () {
     return `<footer class="app-footer no-print"><i class="fa-solid fa-graduation-cap"></i>${esc(txt)}</footer>`;
   }
 
+  let loginViewCtrl = null;
+
+  function refreshLoginFromStore() {
+    if (loginViewCtrl && document.getElementById('loginForm')) {
+      loginViewCtrl.refresh();
+    } else if (!Store.getSession().loggedIn) {
+      renderLogin();
+    }
+  }
+
   /**
    * หน้าเข้าสู่ระบบ — แยกแท็บ "ครู / บุคลากร" และแท็บ "ผู้บริหาร" (รองผู้อำนวยการ / ผู้อำนวยการ)
    * โดยนำรองผู้อำนวยการและผู้อำนวยการออกจากระบบครู แต่คงสิทธิ์ผู้บริหารไว้ครบถ้วน
    */
   function renderLogin() {
-    const db = Store.loadDB();
+    let db = Store.loadDB();
     const look = ThemeEngine.getLook();
-    const termInfo = Store.getTermInfo(db);
-    const teacherUsers = Store.getTeachersOnly(db);
-    const execUsers = Store.getExecutivesOnly(db);
+    let termInfo = Store.getTermInfo(db);
+    let teacherUsers = Store.getTeachersOnly(db);
+    let execUsers = Store.getExecutivesOnly(db);
 
     let loginTab = 'teacher'; // 'teacher' | 'exec'
     let selectedUser = teacherUsers[0] || db.users[0];
@@ -64,13 +74,13 @@ window.ViewsCore = (function () {
             <div class="tech-scanline"></div>
             <canvas class="tech-bg-canvas" id="loginTechCanvas"></canvas>
             <div class="hero-main">
-              <img class="hero-crest" src="${esc(db.school.crestUrl)}" alt="ตราโรงเรียน" onerror="this.style.display='none'">
-              <h1 class="hero-title">${esc(db.school.department)}</h1>
+              <img class="hero-crest" id="loginHeroCrest" src="${esc(db.school.crestUrl)}" alt="ตราโรงเรียน" onerror="this.style.display='none'">
+              <h1 class="hero-title" id="loginHeroDept">${esc(db.school.department)}</h1>
               <div class="hero-rule"></div>
-              <p class="hero-school">${esc(db.school.name)}</p>
-              <p class="hero-sub">${esc(db.school.subtitle || APP_CONFIG.school.subtitle)}</p>
+              <p class="hero-school" id="loginHeroSchool">${esc(db.school.name)}</p>
+              <p class="hero-sub" id="loginHeroSub">${esc(db.school.subtitle || APP_CONFIG.school.subtitle)}</p>
             </div>
-            <div class="hero-foot">${esc(db.school.affiliation)} · ${esc(termInfo.label)}</div>
+            <div class="hero-foot" id="loginHeroFoot">${esc(db.school.affiliation)} · ${esc(termInfo.label)}</div>
           </section>
 
           <section class="login-panel">
@@ -81,19 +91,14 @@ window.ViewsCore = (function () {
               </p>
 
               <div class="login-tabs" id="loginModeTabs" role="tablist">
-                <button type="button" class="login-tab on" data-ltab="teacher" role="tab" aria-selected="true">
+                <button type="button" class="login-tab on" data-ltab="teacher" id="loginTabTeacher" role="tab" aria-selected="true">
                   <i class="fa-solid fa-chalkboard-user"></i>ครู / บุคลากร (${teacherUsers.length})
                 </button>
-                <button type="button" class="login-tab" data-ltab="exec" role="tab" aria-selected="false">
+                <button type="button" class="login-tab" data-ltab="exec" id="loginTabExec" role="tab" aria-selected="false">
                   <i class="fa-solid fa-crown"></i>ผู้บริหาร (${execUsers.length})
                 </button>
               </div>
-              <div id="loginCloudNote" style="margin:-8px 0 14px;font-size:13.5px;color:var(--ink-3);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
-                <span>${Store.hasCloudEndpoint(db)
-                  ? `<i class="fa-solid fa-cloud-check" style="color:var(--ok);margin-right:5px"></i>เชื่อมฐานข้อมูลกลางแล้ว (${db.users.length} คน)`
-                  : `<i class="fa-solid fa-circle-info" style="color:var(--gold);margin-right:5px"></i>ข้อมูลในเครื่องนี้ (${db.users.length} คน) · หากใช้ผ่าน GitHub Pages ให้ตั้งค่า GAS Web App URL ใน <code>js/config.js</code>`}</span>
-                ${Store.hasCloudEndpoint(db) ? `<button type="button" class="lnk" id="loginSyncBtn" style="background:none;border:0;cursor:pointer;font-size:13.5px;padding:0"><i class="fa-solid fa-rotate" style="margin-right:4px"></i>ดึงรายชื่อล่าสุด</button>` : ''}
-              </div>
+              <div id="loginCloudNote" style="margin:-8px 0 14px;font-size:13.5px;color:var(--ink-3);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap"></div>
 
               <form id="loginForm" autocomplete="off">
                 <label class="fld">
@@ -138,15 +143,70 @@ window.ViewsCore = (function () {
     const roleGrid = document.getElementById('loginRoleGrid');
     const userLabel = document.getElementById('loginUserLabel');
     const roleLabel = document.getElementById('loginRoleLabel');
+    const cloudNote = document.getElementById('loginCloudNote');
+    const tabTeacherBtn = document.getElementById('loginTabTeacher');
+    const tabExecBtn = document.getElementById('loginTabExec');
 
-    function populateUsersForTab() {
+    function isInitialLoading() {
+      const st = Store.getSyncState();
+      return Store.hasCloudEndpoint(db) && st.status === 'syncing' && !st.syncedFromCloud && db.users.length <= 1;
+    }
+
+    function renderCloudNote() {
+      const st = Store.getSyncState();
+      if (!Store.hasCloudEndpoint(db)) {
+        cloudNote.innerHTML = `<span><i class="fa-solid fa-circle-info" style="color:var(--gold);margin-right:5px"></i>ข้อมูลในเครื่องนี้ (${db.users.length} คน) · หากใช้ผ่าน GitHub Pages ให้ตั้งค่า GAS Web App URL ใน <code>js/config.js</code></span>`;
+        return;
+      }
+
+      if (st.status === 'syncing') {
+        cloudNote.innerHTML = `
+          <span style="color:var(--brand);font-weight:600"><i class="fa-solid fa-rotate fa-spin" style="margin-right:6px"></i>กำลังโหลดรายชื่อผู้ใช้จากฐานข้อมูลกลาง...</span>`;
+        return;
+      }
+
+      if (st.status === 'offline' && !st.syncedFromCloud) {
+        cloudNote.innerHTML = `
+          <span style="color:var(--red)"><i class="fa-solid fa-triangle-exclamation" style="margin-right:5px"></i>ดึงรายชื่อจากฐานข้อมูลกลางไม่สำเร็จ${st.lastError ? ': ' + esc(st.lastError) : ''}</span>
+          <button type="button" class="lnk" id="loginSyncBtn" style="background:none;border:0;cursor:pointer;font-size:13.5px;padding:0;font-weight:600"><i class="fa-solid fa-rotate" style="margin-right:4px"></i>ลองดึงรายชื่อใหม่</button>`;
+      } else {
+        cloudNote.innerHTML = `
+          <span><i class="fa-solid fa-cloud-check" style="color:var(--ok);margin-right:5px"></i>เชื่อมฐานข้อมูลกลางแล้ว (${db.users.length} คน)</span>
+          <button type="button" class="lnk" id="loginSyncBtn" style="background:none;border:0;cursor:pointer;font-size:13.5px;padding:0"><i class="fa-solid fa-rotate" style="margin-right:4px"></i>ดึงรายชื่อล่าสุด</button>`;
+      }
+
+      const btn = document.getElementById('loginSyncBtn');
+      if (btn) {
+        btn.addEventListener('click', async () => {
+          btn.disabled = true;
+          btn.innerHTML = '<i class="fa-solid fa-rotate fa-spin" style="margin-right:4px"></i>กำลังดึงรายชื่อ...';
+          const res = await Store.syncFromCloud({ force: true });
+          refreshFromLatestDB();
+          if (res && res.ok) {
+            Utils.toast(`อัปเดตรายชื่อล่าสุดแล้ว (${res.db.users.length} คน)`);
+          } else {
+            Utils.toast('ไม่สามารถดึงรายชื่อจาก Google Sheets ได้' + (res && res.error ? ': ' + res.error : ''), 4500);
+          }
+        });
+      }
+    }
+
+    function populateUsersForTab(preserveSelectedId) {
       const list = loginTab === 'exec' ? execUsers : teacherUsers;
+      const loadingFirst = isInitialLoading();
       userLabel.textContent = loginTab === 'exec'
         ? 'เลือกผู้บริหาร (ผู้อำนวยการ / รองผู้อำนวยการ)'
         : 'เลือกชื่อครู / บุคลากร (หัวหน้ากลุ่มสาระฯ / หัวหน้างานวิชาการ / ครู)';
       roleLabel.textContent = loginTab === 'exec'
         ? 'สิทธิ์การเข้าใช้งานผู้บริหาร (พิจารณาและลงนามอนุมัติงานวิชาการ)'
         : 'เลือกบทบาทที่ต้องการเข้าใช้งาน (ตามสิทธิ์ที่แอดมินกำหนด)';
+
+      if (loadingFirst) {
+        sel.innerHTML = '<option value="">กำลังโหลดรายชื่อทั้งหมดจากฐานข้อมูลกลาง กรุณารอสักครู่...</option>';
+        roleGrid.innerHTML = '<div class="hint"><i class="fa-solid fa-rotate fa-spin" style="margin-right:6px;color:var(--brand)"></i>กำลังซิงค์รายชื่อครูและผู้บริหารจาก Google Sheets...</div>';
+        selectedUser = null;
+        return;
+      }
 
       if (!list.length) {
         sel.innerHTML = '<option value="">ไม่พบรายชื่อในกลุ่มนี้</option>';
@@ -162,8 +222,12 @@ window.ViewsCore = (function () {
         return `<option value="${esc(u.id)}">${esc(u.name)} — ${loginTab === 'exec' ? esc(u.position) : esc(u.subjectGroup) + (extra ? ' [' + esc(extra) + ']' : '')}</option>`;
       }).join('');
 
-      selectedUser = list[0];
-      selectedRole = selectedUser.roles[0];
+      const kept = preserveSelectedId && list.find((u) => u.id === preserveSelectedId);
+      selectedUser = kept || list[0];
+      sel.value = selectedUser.id;
+      if (!kept || !selectedUser.roles.includes(selectedRole)) {
+        selectedRole = selectedUser.roles[0];
+      }
       renderAllowedRoles();
     }
 
@@ -183,7 +247,44 @@ window.ViewsCore = (function () {
           </button>`;
       }).join('');
     }
-    populateUsersForTab();
+
+    function refreshFromLatestDB() {
+      const prevSelectedId = sel.value;
+      db = Store.loadDB();
+      termInfo = Store.getTermInfo(db);
+      teacherUsers = Store.getTeachersOnly(db);
+      execUsers = Store.getExecutivesOnly(db);
+
+      const loadingFirst = isInitialLoading();
+      tabTeacherBtn.innerHTML = `<i class="fa-solid fa-chalkboard-user"></i>ครู / บุคลากร (${loadingFirst ? '...' : teacherUsers.length})`;
+      tabExecBtn.innerHTML = `<i class="fa-solid fa-crown"></i>ผู้บริหาร (${loadingFirst ? '...' : execUsers.length})`;
+
+      const crestEl = document.getElementById('loginHeroCrest');
+      if (crestEl && db.school.crestUrl && crestEl.getAttribute('src') !== db.school.crestUrl) {
+        crestEl.src = db.school.crestUrl;
+        crestEl.style.display = '';
+      }
+      const deptEl = document.getElementById('loginHeroDept');
+      if (deptEl) deptEl.textContent = db.school.department;
+      const schoolEl = document.getElementById('loginHeroSchool');
+      if (schoolEl) schoolEl.textContent = db.school.name;
+      const subEl = document.getElementById('loginHeroSub');
+      if (subEl) subEl.textContent = db.school.subtitle || APP_CONFIG.school.subtitle;
+      const footEl = document.getElementById('loginHeroFoot');
+      if (footEl) footEl.textContent = `${db.school.affiliation} · ${termInfo.label}`;
+
+      renderCloudNote();
+      populateUsersForTab(prevSelectedId);
+    }
+
+    loginViewCtrl = { refresh: refreshFromLatestDB };
+    refreshFromLatestDB();
+
+    // หากเปิดหน้า Login แล้วยังไม่เคยซิงค์จากคลาวด์ในรอบนี้ ให้เริ่มซิงค์ทันที
+    const curSync = Store.getSyncState();
+    if (Store.hasCloudEndpoint(db) && !curSync.syncedFromCloud && curSync.status !== 'syncing') {
+      Store.syncFromCloud().then(() => refreshFromLatestDB()).catch(() => refreshFromLatestDB());
+    }
 
     document.getElementById('loginModeTabs').addEventListener('click', (e) => {
       const btn = e.target.closest('.login-tab');
@@ -214,21 +315,6 @@ window.ViewsCore = (function () {
       this.innerHTML = show ? '<i class="fa-regular fa-eye-slash"></i>' : '<i class="fa-regular fa-eye"></i>';
     });
 
-    const loginSyncBtn = document.getElementById('loginSyncBtn');
-    if (loginSyncBtn) {
-      loginSyncBtn.addEventListener('click', async () => {
-        loginSyncBtn.textContent = 'กำลังดึงรายชื่อ...';
-        const res = await Store.syncFromCloud();
-        if (res && res.ok) {
-          Utils.toast(`อัปเดตรายชื่อล่าสุดแล้ว (${res.db.users.length} คน)`);
-          renderLogin();
-        } else {
-          Utils.toast('ไม่สามารถดึงรายชื่อจาก Google Sheets ได้');
-          loginSyncBtn.innerHTML = '<i class="fa-solid fa-rotate" style="margin-right:4px"></i>ดึงรายชื่อล่าสุด';
-        }
-      });
-    }
-
     // เริ่มต้นแอนิเมชันพื้นหลังเทคโนโลยีบนหน้าแรก
     Utils.startTechBgAnimation(document.getElementById('loginTechCanvas'), { count: 48, speed: 0.45, linkDist: 145 });
 
@@ -248,7 +334,10 @@ window.ViewsCore = (function () {
 
     document.getElementById('loginForm').addEventListener('submit', (e) => {
       e.preventDefault();
-      if (!selectedUser) return;
+      if (!selectedUser) {
+        Utils.toast('กำลังโหลดรายชื่อผู้ใช้ กรุณารอสักครู่แล้วลองใหม่อีกครั้ง');
+        return;
+      }
       const pw = e.target.pw.value.trim();
       if (!pw) {
         Utils.toast('กรุณากรอกรหัสผ่านก่อนเข้าสู่ระบบ');
@@ -260,6 +349,7 @@ window.ViewsCore = (function () {
         if (pwIn) { pwIn.value = ''; pwIn.focus(); }
         return;
       }
+      loginViewCtrl = null;
       Store.setSession({ userId: selectedUser.id, activeRole: selectedRole, loggedIn: true });
       Utils.toast(`เข้าสู่ระบบในฐานะ ${roleInfo(selectedRole).label} (${selectedUser.name})`);
       App.go('dash');
@@ -796,7 +886,10 @@ window.ViewsCore = (function () {
                         <div style="font-size:12.5px;color:var(--ink-3)">${esc(s.userName)} · ${esc(s.tabTitle)}</div>
                       </td>
                       <td>${statusBadge(s.status)}<div style="margin-top:4px">${driveBadge(s)}</div></td>
-                      <td style="white-space:nowrap"><button class="btn ghost sm" onclick="App.openDocumentReader('${esc(s.id)}')"><i class="fa-solid fa-book-open-reader"></i>เปิดอ่าน</button></td>
+                      <td style="white-space:nowrap">
+                        <button class="btn ghost sm" onclick="App.openDocumentReader('${esc(s.id)}')"><i class="fa-solid fa-book-open-reader"></i>เปิดอ่าน</button>
+                        ${Store.hasRole(user, 'admin') ? `<button class="btn danger sm" data-dash-del="${esc(s.id)}" title="ลบรายการ (ไม่แจ้งผู้ส่ง)" aria-label="ลบรายการ"><i class="fa-solid fa-minus"></i>ลบ</button>` : ''}
+                      </td>
                     </tr>
                   `).join('')}
                 </tbody>
@@ -806,6 +899,15 @@ window.ViewsCore = (function () {
         </div>
       </div>
     `;
+    el.querySelectorAll('[data-dash-del]').forEach((b) => b.addEventListener('click', async () => {
+      const target = scopeSubs.find((x) => x.id === b.dataset.dashDel);
+      const title = target ? target.title : 'รายการนี้';
+      if (!confirm(`ยืนยันการลบเอกสาร "${title}" และลบไฟล์งานออกจาก Google Drive ใช่หรือไม่?\n(ระบบจะลบข้อมูลและไฟล์งานออกทันทีโดยไม่แจ้งเตือนผู้ส่ง)`)) return;
+      b.disabled = true;
+      await Store.mutate('deleteSubmission', { id: b.dataset.dashDel, driveFileId: (target && target.driveFileId) || '', deleteDriveFile: true });
+      Utils.toast('ลบรายการและไฟล์งานเรียบร้อยแล้ว (ไม่ได้แจ้งเตือนผู้ส่ง)');
+      renderDash();
+    }));
     Utils.startTechBgAnimation(document.getElementById('dashTechCanvas'), { count: 24, speed: 0.32, linkDist: 120 });
   }
 
@@ -856,5 +958,5 @@ window.ViewsCore = (function () {
     `;
   }
 
-  return { roleInfo, statusBadge, driveBadge, footerHtml, renderLogin, renderShell, renderDash, renderTasks };
+  return { roleInfo, statusBadge, driveBadge, footerHtml, renderLogin, refreshLoginFromStore, renderShell, renderDash, renderTasks };
 })();

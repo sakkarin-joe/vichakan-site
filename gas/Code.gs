@@ -30,7 +30,33 @@ const ACAD_GAS = {
   }
 };
 
-function doGet() {
+function doGet(e) {
+  // รองรับการดึงข้อมูลผ่าน GET (?action=loadDB / getVersion / diagnose) เป็นช่องทางสำรองให้เว็บภายนอก/GitHub Pages
+  const action = (e && e.parameter && e.parameter.action) ? String(e.parameter.action).trim() : '';
+  if (action) {
+    let result;
+    try {
+      switch (action) {
+        case 'loadDB':
+          result = apiLoadDB();
+          break;
+        case 'getVersion':
+          result = apiGetVersion();
+          break;
+        case 'diagnose':
+          result = apiDiagnose();
+          break;
+        default:
+          result = { ok: false, error: 'ไม่รู้จักคำสั่ง action: ' + action };
+      }
+    } catch (err) {
+      result = { ok: false, error: err.message };
+    }
+    return ContentService
+      .createTextOutput(JSON.stringify(result))
+      .setMimeType(ContentService.MimeType.JSON);
+  }
+
   try {
     return HtmlService.createTemplateFromFile('Index')
       .evaluate()
@@ -72,8 +98,14 @@ function doPost(e) {
       case 'uploadAcademicFile':
         result = apiUploadAcademicFile(payload);
         break;
+      case 'deleteDriveFile':
+        result = apiDeleteDriveFile(payload.driveFileId);
+        break;
       case 'sendNotificationEmail':
         result = apiSendEmailNotification(payload);
+        break;
+      case 'sendPasswordEmail':
+        result = apiSendPasswordEmail(payload);
         break;
       case 'testEmail':
         result = apiTestEmail(payload);
@@ -322,6 +354,7 @@ function apiMutate(op, data, seedDb) {
     db.submissions = Array.isArray(db.submissions) ? db.submissions : [];
 
     let dirtyUsers = wasEmpty, dirtyTabs = wasEmpty, dirtySubs = wasEmpty;
+    let fileIdToTrash = '';
 
     switch (op) {
       case 'upsertSubmission': {
@@ -333,6 +366,10 @@ function apiMutate(op, data, seedDb) {
         break;
       }
       case 'deleteSubmission': {
+        const target = db.submissions.find((s) => s.id === data.id);
+        if (data.deleteDriveFile !== false) {
+          fileIdToTrash = String((target && target.driveFileId) || (data && data.driveFileId) || '').trim();
+        }
         db.submissions = db.submissions.filter((s) => s.id !== data.id);
         dirtySubs = true;
         break;
@@ -452,11 +489,40 @@ function apiMutate(op, data, seedDb) {
     if (dirtyTabs) mirrorTabs_(ss, db);
     if (dirtySubs) mirrorSubmissions_(ss, db);
 
-    return { ok: true, dbVersion: db.dbVersion, updatedAt: db.updatedAt, db: db };
+    try { lock.releaseLock(); } catch (_) {}
+
+    let driveDeleted = false;
+    let driveDeleteError = '';
+    if (fileIdToTrash) {
+      const delRes = apiDeleteDriveFile(fileIdToTrash);
+      driveDeleted = !!(delRes && delRes.ok);
+      if (!driveDeleted) driveDeleteError = (delRes && delRes.error) || '';
+    }
+
+    return {
+      ok: true,
+      dbVersion: db.dbVersion,
+      updatedAt: db.updatedAt,
+      db: db,
+      driveDeleted: driveDeleted,
+      driveDeleteError: driveDeleteError
+    };
   } catch (err) {
     return { ok: false, error: err.message };
   } finally {
     try { lock.releaseLock(); } catch (_) {}
+  }
+}
+
+function apiDeleteDriveFile(driveFileId) {
+  try {
+    const fid = String(driveFileId || '').trim();
+    if (!fid) return { ok: false, error: 'ไม่ได้ระบุ Drive File ID' };
+    const file = DriveApp.getFileById(fid);
+    file.setTrashed(true);
+    return { ok: true, driveFileId: fid };
+  } catch (err) {
+    return { ok: false, error: err.message };
   }
 }
 
@@ -621,6 +687,67 @@ function apiSendEmailNotification(payload) {
     return { ok: true, toEmail: to, subject: subject };
   } catch (err) {
     appendEmailLog_([new Date().toISOString(), sub.id || '', payload.eventType || '', to, payload.recipientName || '', subject, 'error', err.message]);
+    return { ok: false, error: err.message };
+  }
+}
+
+function apiSendPasswordEmail(payload) {
+  const to = String((payload && payload.toEmail) || '').trim();
+  const dept = String((payload && payload.department) || 'กลุ่มบริหารงานวิชาการ');
+  const school = String((payload && payload.schoolName) || 'โรงเรียนสุรศักดิ์วิทยาคม');
+  const isReset = !!(payload && payload.isReset);
+  const newPassword = String((payload && payload.newPassword) || '');
+  const subject = '[' + dept + '] ' + (isReset ? 'แจ้งรีเซ็ตรหัสผ่านเข้าสู่ระบบ' : 'แจ้งการเปลี่ยนรหัสผ่านเข้าสู่ระบบ');
+
+  try {
+    if (!to || to.indexOf('@') === -1) return { ok: false, error: 'ไม่พบอีเมลปลายทางที่ถูกต้อง' };
+    if (!newPassword) return { ok: false, error: 'ไม่พบรหัสผ่านใหม่สำหรับแจ้งเตือน' };
+
+    const accent = '#1E4E8C';
+    const htmlBody =
+      '<div style="font-family:Tahoma,Arial,sans-serif;max-width:600px;margin:0 auto;border:1px solid #e2e6e4;border-radius:12px;overflow:hidden;background:#ffffff">' +
+        '<div style="background:' + accent + ';color:#ffffff;padding:20px 24px">' +
+          '<div style="font-size:13px;opacity:.9">' + escapeHtmlGas_(dept + ' · ' + school) + '</div>' +
+          '<div style="font-size:19px;font-weight:bold;margin-top:4px">' + escapeHtmlGas_(isReset ? 'แจ้งรีเซ็ตรหัสผ่านเข้าสู่ระบบ' : 'แจ้งการเปลี่ยนรหัสผ่านเข้าสู่ระบบ') + '</div>' +
+        '</div>' +
+        '<div style="padding:22px 24px;color:#1d2b26;font-size:15px;line-height:1.65">' +
+          '<p style="margin:0 0 12px">เรียน คุณ' + escapeHtmlGas_(payload.recipientName || '') + '</p>' +
+          '<p style="margin:0 0 14px">' + escapeHtmlGas_(isReset
+            ? 'รหัสผ่านเข้าสู่ระบบของท่านถูกเปลี่ยนกลับเป็นรหัสผ่านเริ่มต้นเรียบร้อยแล้ว รายละเอียดดังนี้:'
+            : 'ท่านได้ทำการเปลี่ยนรหัสผ่านเข้าสู่ระบบเรียบร้อยแล้ว รายละเอียดสำหรับเข้าสู่ระบบครั้งถัดไป:') + '</p>' +
+          '<div style="padding:14px 18px;border:1px solid #d5e2f2;border-radius:10px;background:#f3f7fc;margin:14px 0">' +
+            '<div style="font-size:13.5px;color:#4a5e75">ชื่อผู้ใช้งาน: <b>' + escapeHtmlGas_(payload.recipientName || '-') + '</b></div>' +
+            '<div style="font-size:13.5px;color:#4a5e75;margin-top:4px">รหัสผ่านใหม่:</div>' +
+            '<div style="font-size:22px;font-weight:bold;letter-spacing:1px;color:' + accent + ';margin-top:4px;font-family:Consolas,monospace">' + escapeHtmlGas_(newPassword) + '</div>' +
+          '</div>' +
+          '<p style="margin:14px 0 0;font-size:13.5px;color:#6b7772">กรุณาเก็บรหัสผ่านนี้ไว้เป็นความลับ หากท่านไม่ได้เป็นผู้ดำเนินการ กรุณาติดต่อผู้ดูแลระบบทันที</p>' +
+        '</div>' +
+        '<div style="padding:12px 24px;background:#f4f6f5;color:#5c6b66;font-size:12.5px;text-align:center;border-top:1px solid #e5e8e6">' +
+          escapeHtmlGas_(payload.footerText || (dept + ' ' + school)) +
+        '</div>' +
+      '</div>';
+
+    const plainBody = [
+      dept + ' ' + school,
+      isReset ? 'แจ้งรีเซ็ตรหัสผ่านเข้าสู่ระบบ' : 'แจ้งการเปลี่ยนรหัสผ่านเข้าสู่ระบบ',
+      'เรียน คุณ' + (payload.recipientName || ''),
+      'รหัสผ่านใหม่ของท่านคือ: ' + newPassword,
+      'กรุณาเก็บรหัสผ่านนี้ไว้เป็นความลับ หากท่านไม่ได้เป็นผู้ดำเนินการ กรุณาติดต่อผู้ดูแลระบบทันที'
+    ].join('\n');
+
+    MailApp.sendEmail({
+      to: to,
+      subject: subject,
+      body: plainBody,
+      htmlBody: htmlBody,
+      name: payload.senderName || (dept + ' ' + school)
+    });
+
+    // บันทึกประวัติการส่งอีเมล (ไม่เก็บรหัสผ่านลงในชีต EMAIL_LOGS)
+    appendEmailLog_([new Date().toISOString(), payload.userId || '', isReset ? 'password_reset' : 'password_changed', to, payload.recipientName || '', subject, 'sent', '']);
+    return { ok: true, toEmail: to, message: 'ส่งรหัสผ่านใหม่ไปยังอีเมล ' + to + ' เรียบร้อยแล้ว' };
+  } catch (err) {
+    appendEmailLog_([new Date().toISOString(), payload.userId || '', isReset ? 'password_reset' : 'password_changed', to, payload.recipientName || '', subject, 'error', err.message]);
     return { ok: false, error: err.message };
   }
 }

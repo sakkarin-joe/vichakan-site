@@ -164,6 +164,69 @@ window.NotifyService = (function () {
   }
 
   /**
+   * ส่งรหัสผ่านใหม่ไปยังอีเมลของผู้ใช้เมื่อผู้ใช้เปลี่ยนหรือรีเซ็ตรหัสผ่าน
+   */
+  async function sendPasswordChangedEmail(user, newPassword, db, opts) {
+    const data = db || Store.loadDB();
+    const emailCfg = Object.assign({}, APP_CONFIG.defaultEmail, data.email || {});
+    const driveCfg = data.drive || {};
+    const toEmail = String((user && user.email) || '').trim();
+
+    if (!toEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(toEmail)) {
+      return { ok: false, status: 'no_email', message: 'ยังไม่ได้ระบุอีเมลในข้อมูลส่วนตัว จึงไม่ได้ส่งรหัสผ่านทางอีเมล' };
+    }
+
+    const payload = {
+      action: 'sendPasswordEmail',
+      userId: (user && user.id) || '',
+      toEmail,
+      recipientName: (user && user.name) || '',
+      newPassword: String(newPassword || ''),
+      isReset: !!(opts && opts.isReset),
+      senderName: emailCfg.senderName || `${data.school.department} ${data.school.name}`,
+      schoolName: data.school.name,
+      department: data.school.department,
+      footerText: data.school.footerText || APP_CONFIG.school.footerText
+    };
+
+    if (Store.isGAS()) {
+      return new Promise((resolve) => {
+        window.google.script.run
+          .withSuccessHandler((res) => {
+            if (res && res.ok) resolve({ ok: true, toEmail, message: res.message || `ส่งรหัสผ่านใหม่ไปยัง ${toEmail} แล้ว` });
+            else resolve({ ok: false, toEmail, message: (res && res.error) || 'ส่งอีเมลแจ้งรหัสผ่านไม่สำเร็จ' });
+          })
+          .withFailureHandler((err) => resolve({ ok: false, toEmail, message: (err && err.message) || 'เชื่อมต่อระบบส่งอีเมลไม่สำเร็จ' }))
+          .apiSendPasswordEmail(payload);
+      });
+    }
+
+    const gasUrl = String((driveCfg && driveCfg.gasWebAppUrl) || (APP_CONFIG.defaultDrive && APP_CONFIG.defaultDrive.gasWebAppUrl) || '').trim();
+    if (!gasUrl) {
+      return { ok: false, toEmail, message: 'ยังไม่ได้ตั้งค่า GAS Web App URL สำหรับส่งอีเมล' };
+    }
+
+    try {
+      const resp = await fetch(gasUrl, {
+        method: 'POST',
+        mode: 'cors',
+        redirect: 'follow',
+        credentials: 'omit',
+        cache: 'no-store',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify(payload)
+      });
+      const res = await resp.json();
+      if (res && res.ok) {
+        return { ok: true, toEmail, message: res.message || `ส่งรหัสผ่านใหม่ไปยัง ${toEmail} แล้ว` };
+      }
+      return { ok: false, toEmail, message: (res && res.error) || 'ส่งอีเมลแจ้งรหัสผ่านไม่สำเร็จ' };
+    } catch (err) {
+      return { ok: false, toEmail, message: 'ส่งอีเมลไม่สำเร็จ: ' + err.message };
+    }
+  }
+
+  /**
    * ทดสอบส่งอีเมลจากหน้าตั้งค่าแอดมิน
    */
   async function sendTestEmail(toEmail, db) {
@@ -206,5 +269,5 @@ window.NotifyService = (function () {
     }
   }
 
-  return { isValidOrgEmail, resolveRecipient, statusLabel, notifyEvent, sendTestEmail };
+  return { isValidOrgEmail, resolveRecipient, statusLabel, notifyEvent, sendPasswordChangedEmail, sendTestEmail };
 })();

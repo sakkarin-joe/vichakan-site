@@ -101,9 +101,22 @@ window.ViewsAcademic = (function () {
         ${sub.driveFileUrl ? `<a class="btn ghost sm" href="${esc(sub.driveFileUrl)}" target="_blank" rel="noopener"><i class="fa-brands fa-google-drive"></i>เปิดใน Drive</a>` : ''}
         ${sub.fileDataUrl ? `<a class="btn ghost sm" href="${sub.fileDataUrl}" download="${esc(sub.fileName)}"><i class="fa-solid fa-download"></i>ดาวน์โหลดไฟล์</a>` : ''}
         ${sub.externalLink ? `<a class="btn ghost sm" href="${esc(sub.externalLink)}" target="_blank" rel="noopener"><i class="fa-solid fa-link"></i>เปิดลิงก์แนบ</a>` : ''}
+        ${Store.hasRole(Store.getCurrentUser(db), 'admin') ? `<button class="btn danger sm" id="modalAdminDelSub"><i class="fa-solid fa-minus"></i>ลบรายการ</button>` : ''}
         <button class="btn ghost sm" onclick="Utils.closeModal()">ปิด</button>
       </div>
     `);
+
+    const modalDelBtn = document.getElementById('modalAdminDelSub');
+    if (modalDelBtn) {
+      modalDelBtn.addEventListener('click', async () => {
+        if (!confirm(`ยืนยันการลบเอกสาร "${sub.title}" และลบไฟล์งานออกจาก Google Drive ใช่หรือไม่?\n(ระบบจะลบข้อมูลและไฟล์งานออกทันทีโดยไม่แจ้งเตือนผู้ส่ง)`)) return;
+        modalDelBtn.disabled = true;
+        await Store.mutate('deleteSubmission', { id: sub.id, driveFileId: sub.driveFileId || '', deleteDriveFile: true });
+        Utils.closeModal();
+        Utils.toast('ลบรายการและไฟล์งานเรียบร้อยแล้ว (ไม่ได้แจ้งเตือนผู้ส่ง)');
+        App.reloadCurrent();
+      });
+    }
   }
 
   function renderTab(params) {
@@ -120,7 +133,8 @@ window.ViewsAcademic = (function () {
     }
 
     const el = ViewsCore.renderShell('tab:' + tab.id, tab.title);
-    const folderPath = DriveService.buildFolderPath(db, tab, user.subjectGroup);
+    const needsCourseCode = DriveService.usesCourseCodeFolder(tab);
+    const folderPath = DriveService.buildFolderPath(db, tab, user.subjectGroup, '');
     const driveReady = DriveService.isConfigured(db, tab);
     const maxMB = (db.drive && db.drive.maxFileSizeMB) || 10;
     const isExecOnly = Store.isExecutive(user);
@@ -142,7 +156,7 @@ window.ViewsAcademic = (function () {
         <div class="note-box" style="background:${driveReady ? 'var(--ok-l)' : 'var(--blue-l)'};color:${driveReady ? 'var(--ok)' : 'var(--blue)'};display:flex;gap:10px;align-items:center;flex-wrap:wrap;justify-content:space-between">
           <div>
             <i class="fa-brands fa-google-drive" style="margin-right:6px"></i>
-            <b>ปลายทาง Google Drive:</b> <code>${esc(folderPath)}</code>
+            <b>ปลายทาง Google Drive:</b> <code id="acadFolderPreview">${esc(folderPath)}</code>
             ${tab.dueDate ? ` · <b>กำหนดส่ง:</b> ${thaiDateFull(tab.dueDate)}` : ''}
           </div>
           <span>${driveReady ? '<i class="fa-solid fa-circle-check"></i> เชื่อมต่อ Drive พร้อมอัปโหลดอัตโนมัติ' : 'ตั้งค่า Folder ID + Web App URL ในเมนูแอดมินเพื่อซิงค์เข้า Drive จริง'}</span>
@@ -150,8 +164,8 @@ window.ViewsAcademic = (function () {
 
         <form id="acadSubForm">
           <div class="row c3">
-            <label class="fld"><span class="lb">รหัสวิชา (ถ้ามี)</span>
-              <input class="inp" name="courseCode" placeholder="เช่น ว32101">
+            <label class="fld"><span class="lb">${needsCourseCode ? 'รหัสวิชา * (ใช้สร้างโฟลเดอร์และชื่อไฟล์ใน Drive)' : 'รหัสวิชา (ถ้ามี)'}</span>
+              <input class="inp" name="courseCode" id="acadCourseCode" placeholder="เช่น ว32101" ${needsCourseCode ? 'required' : ''}>
             </label>
             <label class="fld"><span class="lb">ชื่อรายวิชา / งาน</span>
               <input class="inp" name="courseName" placeholder="เช่น วิทยาการคำนวณ 2">
@@ -224,6 +238,22 @@ window.ViewsAcademic = (function () {
       </div>
     `;
 
+    const subForm = document.getElementById('acadSubForm');
+    function updateDrivePreview() {
+      if (!subForm) return;
+      const previewEl = document.getElementById('acadFolderPreview');
+      const ccVal = subForm.courseCode ? subForm.courseCode.value.trim() : '';
+      const sgVal = subForm.subjectGroup ? subForm.subjectGroup.value : user.subjectGroup;
+      if (previewEl) {
+        previewEl.textContent = DriveService.buildFolderPath(Store.loadDB(), tab, sgVal, ccVal);
+      }
+      const fnEl = document.getElementById('acadFileName');
+      if (fnEl && pickedFile) {
+        const driveName = DriveService.buildDriveFileName({ fileName: pickedFile.name, courseCode: ccVal, userName: user.name }, tab);
+        fnEl.textContent = `เลือกไฟล์แล้ว: ${pickedFile.name} (${(pickedFile.size / 1024).toFixed(0)} KB) → ชื่อไฟล์ใน Drive: ${driveName}`;
+      }
+    }
+
     const fileIn = document.getElementById('acadFileInput');
     if (fileIn) fileIn.addEventListener('change', async (e) => {
       const f = e.target.files[0];
@@ -239,13 +269,22 @@ window.ViewsAcademic = (function () {
         type: f.type || 'application/octet-stream',
         dataUrl: await Utils.readFileAsDataURL(f)
       };
-      document.getElementById('acadFileName').textContent = `เลือกไฟล์แล้ว: ${f.name} (${(f.size / 1024).toFixed(0)} KB)`;
+      updateDrivePreview();
     });
 
-    const subForm = document.getElementById('acadSubForm');
+    if (subForm) {
+      if (subForm.courseCode) subForm.courseCode.addEventListener('input', updateDrivePreview);
+      if (subForm.subjectGroup) subForm.subjectGroup.addEventListener('change', updateDrivePreview);
+    }
+
     if (subForm) subForm.addEventListener('submit', async (e) => {
       e.preventDefault();
       const f = e.target;
+      if (needsCourseCode && !f.courseCode.value.trim()) {
+        Utils.toast('กรุณาระบุรหัสวิชา (ใช้สร้างโฟลเดอร์ย่อยและชื่อไฟล์ใน Google Drive)');
+        if (f.courseCode) f.courseCode.focus();
+        return;
+      }
       if (!pickedFile && !f.externalLink.value.trim()) {
         Utils.toast('กรุณาเลือกไฟล์เอกสาร หรือระบุลิงก์เอกสารอย่างน้อย 1 อย่าง');
         return;
@@ -276,7 +315,7 @@ window.ViewsAcademic = (function () {
         driveStatus: 'local',
         driveFileId: '',
         driveFileUrl: '',
-        driveFolderPath: DriveService.buildFolderPath(cur, tab, f.subjectGroup.value),
+        driveFolderPath: DriveService.buildFolderPath(cur, tab, f.subjectGroup.value, f.courseCode.value.trim()),
         status: tab.requireApproval === false ? 'approved' : 'submitted',
         submittedAt: new Date().toISOString(),
         reviews: []
@@ -348,7 +387,9 @@ window.ViewsAcademic = (function () {
                     <button class="btn sm" data-read="${esc(s.id)}"><i class="fa-solid fa-book-open-reader"></i>เปิดอ่าน</button>
                     <button class="btn ghost sm" data-detail="${esc(s.id)}">สถานะ</button>
                     ${s.driveStatus !== 'synced' && s.fileDataUrl && DriveService.isConfigured(db, tab) ? `<button class="btn ghost sm" data-sync="${esc(s.id)}" title="ซิงค์ขึ้น Google Drive"><i class="fa-brands fa-google-drive"></i></button>` : ''}
-                    ${(s.userId === user.id || Store.hasRole(user, 'admin')) && s.status !== 'approved' ? `<button class="btn ghost sm" data-del="${esc(s.id)}" title="ลบ"><i class="fa-solid fa-trash"></i></button>` : ''}
+                    ${Store.hasRole(user, 'admin')
+                      ? `<button class="btn danger sm" data-del="${esc(s.id)}" title="ลบรายการ (ไม่แจ้งผู้ส่ง)" aria-label="ลบรายการ"><i class="fa-solid fa-minus"></i>ลบ</button>`
+                      : (s.userId === user.id && s.status !== 'approved' ? `<button class="btn ghost sm" data-del="${esc(s.id)}" title="ลบ"><i class="fa-solid fa-trash"></i></button>` : '')}
                   </td>
                 </tr>
               `).join('')}
@@ -375,9 +416,16 @@ window.ViewsAcademic = (function () {
         renderTab({ id: tab.id });
       }));
       box.querySelectorAll('[data-del]').forEach((b) => b.addEventListener('click', async () => {
-        if (!confirm('ต้องการลบเอกสารรายการนี้ใช่หรือไม่?')) return;
-        await Store.mutate('deleteSubmission', { id: b.dataset.del });
-        Utils.toast('ลบรายการเรียบร้อยแล้ว');
+        const isAdmin = Store.hasRole(user, 'admin');
+        const target = visibleSubs.find((x) => x.id === b.dataset.del);
+        const title = target ? target.title : 'รายการนี้';
+        const msg = isAdmin
+          ? `ยืนยันการลบเอกสาร "${title}" และลบไฟล์งานออกจาก Google Drive ใช่หรือไม่?\n(ระบบจะลบข้อมูลและไฟล์งานออกทันทีโดยไม่แจ้งเตือนผู้ส่ง)`
+          : `ต้องการลบเอกสาร "${title}" และลบไฟล์งานออกจาก Google Drive ใช่หรือไม่?`;
+        if (!confirm(msg)) return;
+        b.disabled = true;
+        await Store.mutate('deleteSubmission', { id: b.dataset.del, driveFileId: (target && target.driveFileId) || '', deleteDriveFile: true });
+        Utils.toast(isAdmin ? 'ลบรายการและไฟล์งานเรียบร้อยแล้ว (ไม่ได้แจ้งเตือนผู้ส่ง)' : 'ลบรายการและไฟล์งานเรียบร้อยแล้ว');
         renderTab({ id: tab.id });
       }));
     }

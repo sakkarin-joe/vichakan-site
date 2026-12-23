@@ -170,12 +170,10 @@ window.App = (function () {
     }
   }
 
-  function safeRefreshAfterRemoteSync() {
+  function safeRefreshAfterRemoteSync(forceLoginRefresh) {
     const activeTag = document.activeElement && document.activeElement.tagName;
     const isTyping = ['INPUT', 'TEXTAREA', 'SELECT'].includes(activeTag);
     const modalOpen = !!(document.getElementById('modalRoot') && document.getElementById('modalRoot').innerHTML.trim());
-    const pwIn = document.getElementById('loginPwInput');
-    const hasTypedPw = !!(pwIn && pwIn.value);
 
     if (Store.getSession().loggedIn) {
       if (isTyping || modalOpen) {
@@ -183,9 +181,14 @@ window.App = (function () {
       } else {
         reloadCurrent();
       }
-    } else if (!hasTypedPw && !modalOpen) {
-      // อัปเดตรายชื่อครู/ผู้บริหารในหน้า Login อัตโนมัติเมื่อซิงค์จาก Google Sheets เสร็จ
-      ViewsCore.renderLogin();
+    } else if (!modalOpen) {
+      // อัปเดตรายชื่อครู/ผู้บริหารในหน้า Login ทันทีเมื่อซิงค์จาก Google Sheets เสร็จ
+      // โดยคงแท็บและรหัสผ่านที่ผู้ใช้อาจกำลังกรอกไว้ (ไม่รีเซ็ตหาย)
+      if (typeof ViewsCore.refreshLoginFromStore === 'function') {
+        ViewsCore.refreshLoginFromStore();
+      } else if (forceLoginRefresh) {
+        ViewsCore.renderLogin();
+      }
     }
   }
 
@@ -194,16 +197,24 @@ window.App = (function () {
     booted = true;
     try {
       ThemeEngine.applyLook();
-      // 1) แสดงหน้าแรกทันที (< 50ms) ไม่ต้องรอเครือข่ายหรือ Google Sheets เพื่อไม่ให้ค้างที่หน้าโหลด
+
+      // 1) เริ่มซิงค์ข้อมูลล่าสุดจาก Google Sheets ทันที (ให้สถานะเป็น syncing ก่อน render หน้าแรก
+      //    เพื่อไม่ให้แสดงข้อความเท็จว่า "เชื่อมฐานข้อมูลกลางแล้ว (1 คน)" ระหว่างกำลังดึงรายชื่อ)
+      const initialSync = Store.hasCloudEndpoint()
+        ? Store.syncFromCloud().then((res) => {
+            safeRefreshAfterRemoteSync(true);
+            return res;
+          }).catch(() => {
+            safeRefreshAfterRemoteSync(true);
+          })
+        : null;
+
+      // 2) แสดงหน้าแรกทันที (< 50ms) ไม่ค้างหน้าโหลด
       renderInitialScreen();
 
-      // 2) ซิงค์ข้อมูลล่าสุดจาก Google Sheets แบบเบื้องหลัง (Non-blocking พร้อม Timeout 8 วินาที)
-      Store.syncFromCloud().then((res) => {
-        if (res && res.ok) safeRefreshAfterRemoteSync();
-      }).catch(() => {});
-
       // 3) เปิดระบบซิงค์อัตโนมัติสำหรับใช้งานพร้อมกันหลายคน (เช็กเวอร์ชันทุก 25 วินาที + ซิงค์ข้ามแท็บ)
-      Store.startAutoSync(safeRefreshAfterRemoteSync);
+      Store.startAutoSync(() => safeRefreshAfterRemoteSync(false));
+      void initialSync;
     } catch (err) {
       console.error('Init error:', err);
       try { ViewsCore.renderLogin(); } catch (_) {}

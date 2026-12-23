@@ -135,6 +135,7 @@ window.ViewsReview = (function () {
                     <td style="white-space:nowrap">
                       <button class="btn ghost sm" data-read="${esc(s.id)}"><i class="fa-solid fa-book-open-reader"></i>เปิดอ่าน</button>
                       ${actionable ? `<button class="btn sm" data-act="${esc(s.id)}">${esc(actionLabelFor(activeRole))}</button>` : ''}
+                      ${Store.hasRole(user, 'admin') ? `<button class="btn danger sm" data-del="${esc(s.id)}" title="ลบรายการ (ไม่แจ้งผู้ส่ง)" aria-label="ลบรายการ"><i class="fa-solid fa-minus"></i>ลบ</button>` : ''}
                     </td>
                   </tr>`;
               }).join('')}
@@ -144,6 +145,15 @@ window.ViewsReview = (function () {
 
       box.querySelectorAll('[data-read]').forEach((b) => b.addEventListener('click', () => App.openDocumentReader(b.dataset.read)));
       box.querySelectorAll('[data-act]').forEach((b) => b.addEventListener('click', () => openReviewModal(b.dataset.act)));
+      box.querySelectorAll('[data-del]').forEach((b) => b.addEventListener('click', async () => {
+        const target = scoped.find((x) => x.id === b.dataset.del);
+        const title = target ? target.title : 'รายการนี้';
+        if (!confirm(`ยืนยันการลบเอกสาร "${title}" และลบไฟล์งานออกจาก Google Drive ใช่หรือไม่?\n(ระบบจะลบข้อมูลและไฟล์งานออกทันทีโดยไม่แจ้งเตือนผู้ส่ง)`)) return;
+        b.disabled = true;
+        await Store.mutate('deleteSubmission', { id: b.dataset.del, driveFileId: (target && target.driveFileId) || '', deleteDriveFile: true });
+        Utils.toast('ลบรายการและไฟล์งานเรียบร้อยแล้ว (ไม่ได้แจ้งเตือนผู้ส่ง)');
+        renderReviewQueue();
+      }));
     }
 
     function openReviewModal(subId) {

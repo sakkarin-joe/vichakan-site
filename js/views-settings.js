@@ -443,7 +443,7 @@ window.ViewsSettings = (function () {
       <div class="note-box" style="background:var(--blue-l);color:var(--blue)">
         <b>หลักการทำงานของการเก็บไฟล์อัตโนมัติเข้า Google Drive:</b><br>
         เมื่อครูอัปโหลดไฟล์ในแท็บใดก็ตาม ระบบจะส่งไฟล์ไปยังโฟลเดอร์ Google Drive ปลายทาง พร้อมสร้างโฟลเดอร์ย่อยแยกตาม
-        <b>ภาคเรียน → หัวข้อแท็บ → กลุ่มสาระการเรียนรู้</b> ให้อัตโนมัติ (รองรับทั้งโหมดรันใน Google Apps Script และโหมดเว็บแยกผ่าน GAS Web App URL)
+        <b>ภาคเรียน → หัวข้อแท็บ → กลุ่มสาระการเรียนรู้</b> อัตโนมัติ (และสำหรับแท็บงานรายวิชาทั้ง 6 แท็บ ได้แก่ 01, 02, 03, 04, 05, 07 จะสร้างชั้นที่ 4 ตาม <b>รหัสวิชา</b> พร้อมตั้งชื่อไฟล์เป็น <code>รหัสวิชา_ชื่อไฟล์</code> ให้อัตโนมัติ)
       </div>
 
       ${!Store.isGAS() ? `
@@ -946,17 +946,17 @@ window.ViewsSettings = (function () {
       const target = db.users.find((x) => x.id === b.dataset.editU);
       if (target) openUserModal(target);
     }));
-    box.querySelectorAll('[data-rstpw-u]').forEach((b) => b.addEventListener('click', () => {
+    box.querySelectorAll('[data-rstpw-u]').forEach((b) => b.addEventListener('click', async () => {
       const target = db.users.find((x) => x.id === b.dataset.rstpwU);
       if (!target || !confirm(`รีเซ็ตรหัสผ่านของ "${target.name}" กลับเป็นรหัสผ่านเริ่มต้นของโรงเรียนใช่หรือไม่?`)) return;
-      Store.mutate('updateUserPassword', { id: target.id, password: '' });
+      await Store.mutate('updateUserPassword', { id: target.id, password: '' });
       Utils.okPop();
       Utils.toast(`รีเซ็ตรหัสผ่านของ ${target.name} เรียบร้อยแล้ว`);
     }));
-    box.querySelectorAll('[data-del-u]').forEach((b) => b.addEventListener('click', () => {
+    box.querySelectorAll('[data-del-u]').forEach((b) => b.addEventListener('click', async () => {
       const target = db.users.find((x) => x.id === b.dataset.delU);
       if (!target || !confirm(`ต้องการลบผู้ใช้งาน "${target.name}" ใช่หรือไม่?`)) return;
-      Store.mutate('deleteUser', { id: b.dataset.delU });
+      await Store.mutate('deleteUser', { id: b.dataset.delU });
       Utils.toast('ลบผู้ใช้งานเรียบร้อยแล้ว');
       renderSettings({ sub: 'users' });
     }));
@@ -1006,6 +1006,7 @@ window.ViewsSettings = (function () {
 
       <div class="card">
         <h2>เปลี่ยนรหัสผ่าน</h2>
+        <p class="sub">เมื่อเปลี่ยนรหัสผ่าน ระบบจะส่งรหัสผ่านใหม่ไปยังอีเมลของท่าน (${user.email ? `<b>${esc(user.email)}</b>` : '<span style="color:var(--red)">ยังไม่ได้ระบุอีเมล — กรุณากรอกอีเมลด้านบนและบันทึกก่อน</span>'}) โดยอัตโนมัติ</p>
         <form id="pwF">
           <div class="row c3">
             <label class="fld"><span class="lb">รหัสผ่านปัจจุบัน</span><input class="inp" type="password" name="old" required></label>
@@ -1044,19 +1045,40 @@ window.ViewsSettings = (function () {
       renderProfile();
     });
 
-    document.getElementById('pwF').addEventListener('submit', (e) => {
+    document.getElementById('pwF').addEventListener('submit', async (e) => {
       e.preventDefault();
       const f = e.target;
       if (!Store.verifyPassword(user, f.old.value, db)) { Utils.toast('รหัสผ่านปัจจุบันไม่ถูกต้อง'); return; }
       if (f.n1.value !== f.n2.value) { Utils.toast('รหัสผ่านใหม่ไม่ตรงกัน'); return; }
-      Store.mutate('updateUserPassword', { id: user.id, password: f.n1.value });
+      const submitBtn = f.querySelector('button[type="submit"]');
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i>กำลังเปลี่ยนรหัสผ่านและส่งอีเมล...';
+      }
+      const newPw = f.n1.value;
+      await Store.mutate('updateUserPassword', { id: user.id, password: newPw });
+      const freshDb = Store.loadDB();
+      const freshUser = Store.getCurrentUser(freshDb) || user;
+      const mailRes = await NotifyService.sendPasswordChangedEmail(freshUser, newPw, freshDb, { isReset: false });
       Utils.okPop();
-      Utils.toast('เปลี่ยนรหัสผ่านเรียบร้อยแล้ว');
+      Utils.toast(mailRes && mailRes.ok
+        ? `เปลี่ยนรหัสผ่านเรียบร้อยแล้ว · ${mailRes.message}`
+        : `เปลี่ยนรหัสผ่านเรียบร้อยแล้ว (${(mailRes && mailRes.message) || 'ไม่สามารถส่งอีเมลได้'})`, 5000);
       renderProfile();
     });
-    document.getElementById('pwBack').addEventListener('click', () => {
-      Store.mutate('updateUserPassword', { id: user.id, password: '' });
-      Utils.toast('กลับไปใช้รหัสผ่านกลางเรียบร้อยแล้ว');
+    document.getElementById('pwBack').addEventListener('click', async () => {
+      const btn = document.getElementById('pwBack');
+      if (btn) btn.disabled = true;
+      await Store.mutate('updateUserPassword', { id: user.id, password: '' });
+      const freshDb = Store.loadDB();
+      const freshUser = Store.getCurrentUser(freshDb) || user;
+      const defPw = (freshDb.school && freshDb.school.defaultPasscode) || APP_CONFIG.school.defaultPasscode;
+      const mailRes = await NotifyService.sendPasswordChangedEmail(freshUser, defPw, freshDb, { isReset: true });
+      Utils.okPop();
+      Utils.toast(mailRes && mailRes.ok
+        ? `กลับไปใช้รหัสผ่านกลางแล้ว · ${mailRes.message}`
+        : 'กลับไปใช้รหัสผ่านกลางเรียบร้อยแล้ว', 4500);
+      renderProfile();
     });
   }
 

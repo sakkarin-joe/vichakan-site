@@ -22,25 +22,77 @@ window.DriveService = (function () {
     return s;
   }
 
+  const COURSE_FOLDER_TAB_IDS = new Set([
+    'tab_lesson_plan',
+    'tab_syllabus',
+    'tab_media',
+    'tab_grade_report',
+    'tab_exam',
+    'tab_supervision'
+  ]);
+
+  const COURSE_FOLDER_SUBFOLDERS = new Set([
+    '01_แผนการจัดการเรียนรู้',
+    '02_โครงการสอนและโครงสร้างรายวิชา',
+    '03_สื่อนวัตกรรมและเทคโนโลยีการสอน',
+    '04_แบบรายงานผลการเรียน_ปพ5',
+    '05_ข้อสอบและตารางวิเคราะห์ข้อสอบ',
+    '07_บันทึกหลังสอนและนิเทศการสอน'
+  ]);
+
+  function usesCourseCodeFolder(tab) {
+    if (!tab) return false;
+    if (tab.useCourseCodeFolder === true) return true;
+    if (tab.useCourseCodeFolder === false) return false;
+    const id = String(tab.id || '').trim();
+    const sub = String(tab.driveSubfolder || '').trim();
+    return COURSE_FOLDER_TAB_IDS.has(id) || COURSE_FOLDER_SUBFOLDERS.has(sub);
+  }
+
+  function sanitizeSegment(str) {
+    return String(str || '').trim().replace(/[\\/:*?"<>|]/g, '_').replace(/\s+/g, '');
+  }
+
+  function buildDriveFileName(submission, tab) {
+    const origName = String((submission && submission.fileName) || 'academic_document.pdf').trim();
+    if (usesCourseCodeFolder(tab)) {
+      const cc = sanitizeSegment(submission && submission.courseCode);
+      if (cc) {
+        if (origName.toLowerCase().startsWith(cc.toLowerCase() + '_')) return origName;
+        return `${cc}_${origName}`;
+      }
+    }
+    const userPrefix = String((submission && submission.userName) || '').trim().replace(/\s+/g, '_');
+    return userPrefix ? `${userPrefix}_${origName}` : origName;
+  }
+
   /**
    * สร้างเส้นทางโฟลเดอร์ปลายทางตามที่แอดมินตั้งค่าไว้
-   * เช่น: เอกสารกลุ่มบริหารงานวิชาการ_SSWK / 2_2569 / 01_แผนการจัดการเรียนรู้ / วิทยาศาสตร์และเทคโนโลยี
+   * เช่น: เอกสารกลุ่มบริหารงานวิชาการ_SSWK/ภาคเรียน_2_2569/01_แผนการจัดการเรียนรู้/วิทยาศาสตร์และเทคโนโลยี/ว32101
    */
-  function buildFolderPath(db, tab, subjectGroup) {
+  function buildFolderPath(db, tab, subjectGroup, courseCode) {
     const d = db.drive || {};
     const parts = [d.rootFolderName || 'เอกสารกลุ่มบริหารงานวิชาการ'];
-    if (d.autoSubfolderByTerm) parts.push(String(db.term || '').replace('/', '_'));
+    if (d.autoSubfolderByTerm) parts.push('ภาคเรียน_' + String(db.term || '').replace('/', '_'));
     if (d.autoSubfolderByTab && tab) parts.push(tab.driveSubfolder || tab.title);
     if (d.autoSubfolderBySubject && subjectGroup) parts.push(subjectGroup);
+    if (usesCourseCodeFolder(tab)) {
+      const cc = sanitizeSegment(courseCode);
+      parts.push(cc || '<รหัสวิชา>');
+    }
     return parts.filter(Boolean).join('/');
   }
 
-  function buildSubfoldersArray(db, tab, subjectGroup) {
+  function buildSubfoldersArray(db, tab, subjectGroup, courseCode) {
     const d = db.drive || {};
     const parts = [];
     if (d.autoSubfolderByTerm) parts.push('ภาคเรียน_' + String(db.term || '').replace('/', '_'));
     if (d.autoSubfolderByTab && tab) parts.push(tab.driveSubfolder || tab.title);
     if (d.autoSubfolderBySubject && subjectGroup) parts.push(subjectGroup);
+    if (usesCourseCodeFolder(tab)) {
+      const cc = sanitizeSegment(courseCode);
+      parts.push(cc || 'ไม่ระบุรหัสวิชา');
+    }
     return parts.filter(Boolean);
   }
 
@@ -57,10 +109,15 @@ window.DriveService = (function () {
     const data = db || Store.loadDB();
     const driveCfg = data.drive || {};
     const targetFolderId = extractFolderId((tab && tab.driveFolderId) || driveCfg.rootFolderId);
-    const folderPath = buildFolderPath(data, tab, submission.subjectGroup);
-    const subfolders = tab && tab.driveFolderId
-      ? (driveCfg.autoSubfolderBySubject ? [submission.subjectGroup] : [])
-      : buildSubfoldersArray(data, tab, submission.subjectGroup);
+    const folderPath = buildFolderPath(data, tab, submission.subjectGroup, submission.courseCode);
+    let subfolders;
+    if (tab && tab.driveFolderId) {
+      subfolders = [];
+      if (driveCfg.autoSubfolderBySubject && submission.subjectGroup) subfolders.push(submission.subjectGroup);
+      if (usesCourseCodeFolder(tab)) subfolders.push(sanitizeSegment(submission.courseCode) || 'ไม่ระบุรหัสวิชา');
+    } else {
+      subfolders = buildSubfoldersArray(data, tab, submission.subjectGroup, submission.courseCode);
+    }
 
     if (!submission.fileDataUrl) {
       return {
@@ -76,7 +133,7 @@ window.DriveService = (function () {
       action: 'uploadAcademicFile',
       rootFolderId: targetFolderId,
       subfolders,
-      fileName: `${submission.userName.replace(/\s+/g, '_')}_${submission.fileName}`,
+      fileName: buildDriveFileName(submission, tab),
       mimeType: submission.fileType || 'application/octet-stream',
       dataUrl: submission.fileDataUrl,
       metadata: {
@@ -212,5 +269,5 @@ window.DriveService = (function () {
     }
   }
 
-  return { extractFolderId, buildFolderPath, isConfigured, uploadSubmissionFile, testConnection };
+  return { extractFolderId, usesCourseCodeFolder, buildDriveFileName, buildFolderPath, isConfigured, uploadSubmissionFile, testConnection };
 })();
