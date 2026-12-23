@@ -2681,23 +2681,26 @@ window.Store = (function () {
 
   function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
 
+  let lastCloudError = '';
+
   async function drainQueue() {
-    if (draining) return;
+    if (draining) return { ok: true, cloudSynced: false };
     const db = loadDB();
-    if (!hasCloudEndpoint(db)) return;
+    if (!hasCloudEndpoint(db)) return { ok: true, cloudSynced: false, localOnly: true };
     const gasUrl = db.drive && db.drive.gasWebAppUrl;
     let queue = readQueue();
-    if (!queue.length) return;
+    if (!queue.length) return { ok: true, cloudSynced: true };
 
     draining = true;
+    lastCloudError = '';
     syncState.status = 'syncing';
     emitSyncState();
+    let allOk = true;
 
     try {
       while (queue.length > 0) {
         const job = queue[0];
         let res = null;
-        // ลองส่งซ้ำอัตโนมัติสูงสุด 3 ครั้งพร้อม Jitter Backoff เมื่อเจอ LOCK_BUSY หรือเน็ตสะดุด
         for (let attempt = 0; attempt < 3; attempt++) {
           const curSeed = sanitizeDB(loadDB());
           res = await callCloudMutateOnce(job.op, job.data, curSeed, gasUrl);
@@ -2713,7 +2716,6 @@ window.Store = (function () {
           if (res.db) {
             const merged = sanitizeDB(res.db);
             if (gasUrl && !merged.drive.gasWebAppUrl) merged.drive.gasWebAppUrl = gasUrl;
-            // คงไฟล์แนบในเครื่องไว้สำหรับรายการที่ยังไม่ได้ซิงค์ขึ้น Drive
             const localNow = loadDB();
             const localDataMap = {};
             localNow.submissions.forEach((s) => { if (s.fileDataUrl) localDataMap[s.id] = s.fileDataUrl; });
@@ -2722,20 +2724,23 @@ window.Store = (function () {
           }
           syncState.lastSyncedAt = new Date().toISOString();
         } else if (res && !res.retryable) {
-          // error ถาวร (เช่น เอกสารถูกลบไปแล้ว) -> ปลดคิวออกเพื่อไม่ให้ค้างรายการอื่น
+          allOk = false;
+          lastCloudError = (res && res.error) || 'เซิร์ฟเวอร์ปฏิเสธการบันทึก';
           queue.shift();
           writeQueue(queue);
         } else {
-          // เน็ตหลุดหรือคิวเต็มชั่วคราว -> เก็บคิวไว้แล้วลองใหม่รอบถัดไป
+          allOk = false;
+          lastCloudError = (res && res.error) || 'ไม่สามารถเชื่อมต่อฐานข้อมูล Google Sheets ได้';
           syncState.status = 'queued';
           emitSyncState();
           break;
         }
       }
       if (readQueue().length === 0) {
-        syncState.status = 'synced';
+        syncState.status = allOk ? 'synced' : 'offline';
         emitSyncState();
       }
+      return { ok: allOk, cloudSynced: allOk, error: lastCloudError };
     } finally {
       draining = false;
     }
@@ -2743,6 +2748,7 @@ window.Store = (function () {
 
   /**
    * ฟังก์ชันหลักสำหรับการแก้ไขข้อมูลทุกจุดในระบบ (Atomic + Multi-User Safe)
+   * หากซิงค์ขึ้น Google Sheets ไม่สำเร็จ จะแจ้งเตือนสาเหตุทันที (ไม่กลืน Error เงียบ ๆ)
    */
   async function mutate(op, data) {
     const cur = loadDB();
@@ -2750,7 +2756,6 @@ window.Store = (function () {
     try {
       writeLocalDB(updated);
     } catch (_) {
-      // กรณีไฟล์ใน localStorage เต็มโควตาเบราว์เซอร์ ให้ล้าง dataUrl เก่าที่ซิงค์ Drive แล้ว
       updated.submissions.forEach((s) => { if (s.driveStatus === 'synced') s.fileDataUrl = ''; });
       writeLocalDB(updated);
     }
@@ -2759,9 +2764,38 @@ window.Store = (function () {
       const q = readQueue();
       q.push({ id: Utils.uid('q'), op, data: prepareCloudData(op, data), at: new Date().toISOString() });
       writeQueue(q);
-      await drainQueue();
+      const syncRes = await drainQueue();
+      if (syncRes && !syncRes.ok && syncRes.error && typeof Utils !== 'undefined' && Utils.toast) {
+        Utils.toast('บันทึกในเครื่องแล้ว แต่ซิงค์ขึ้น Google Sheets ไม่สำเร็จ: ' + syncRes.error, 5500);
+      }
     }
     return loadDB();
+  }
+
+  async function diagnoseCloud() {
+    const db = loadDB();
+    if (!hasCloudEndpoint(db)) {
+      return { ok: false, error: 'ยังไม่ได้เชื่อมต่อ Google Apps Script (กรุณาเปิดผ่านลิงก์ Apps Script หรือตั้งค่า GAS Web App URL)' };
+    }
+    const gasUrl = db.drive && db.drive.gasWebAppUrl;
+    if (isGAS()) {
+      return runGasWithTimeout((done) => {
+        window.google.script.run
+          .withSuccessHandler((res) => done(res || { ok: false, error: 'ไม่มีข้อมูลตอบกลับ' }))
+          .withFailureHandler((err) => done({ ok: false, error: err.message }))
+          .apiDiagnose();
+      }, 8000, { ok: false, error: 'หมดเวลาเชื่อมต่อ Google Sheets' });
+    }
+    try {
+      const resp = await fetchWithTimeout(gasUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify({ action: 'diagnose' })
+      }, 8000);
+      return await resp.json();
+    } catch (err) {
+      return { ok: false, error: err.message };
+    }
   }
 
   // คง saveDB ไว้เพื่อความเข้ากันได้ย้อนหลัง (เรียกผ่าน replaceFullDB)
@@ -3008,7 +3042,7 @@ window.Store = (function () {
   return {
     isGAS, hasCloudEndpoint, isExecutive, normalizeRoles,
     loadDB, saveDB, mutate, resetDB,
-    syncFromCloud, drainQueue, startAutoSync, onSyncStateChange, getSyncState,
+    syncFromCloud, drainQueue, diagnoseCloud, startAutoSync, onSyncStateChange, getSyncState,
     getSession, setSession, clearSession, verifyPassword,
     getCurrentUser, getActiveRole, hasRole,
     getTeachersOnly, getExecutivesOnly,
@@ -3531,11 +3565,17 @@ window.ViewsCore = (function () {
 
               <div class="login-tabs" id="loginModeTabs" role="tablist">
                 <button type="button" class="login-tab on" data-ltab="teacher" role="tab" aria-selected="true">
-                  <i class="fa-solid fa-chalkboard-user"></i>ครู / บุคลากร
+                  <i class="fa-solid fa-chalkboard-user"></i>ครู / บุคลากร (${teacherUsers.length})
                 </button>
                 <button type="button" class="login-tab" data-ltab="exec" role="tab" aria-selected="false">
-                  <i class="fa-solid fa-crown"></i>ผู้บริหาร
+                  <i class="fa-solid fa-crown"></i>ผู้บริหาร (${execUsers.length})
                 </button>
+              </div>
+              <div id="loginCloudNote" style="margin:-8px 0 14px;font-size:13.5px;color:var(--ink-3);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+                <span>${Store.hasCloudEndpoint(db)
+                  ? `<i class="fa-solid fa-cloud-check" style="color:var(--ok);margin-right:5px"></i>เชื่อมฐานข้อมูลกลางแล้ว (${db.users.length} คน)`
+                  : `<i class="fa-solid fa-circle-info" style="color:var(--gold);margin-right:5px"></i>ข้อมูลในเครื่องนี้ (${db.users.length} คน) · หากใช้ผ่าน GitHub Pages ให้ตั้งค่า GAS Web App URL ใน <code>js/config.js</code>`}</span>
+                ${Store.hasCloudEndpoint(db) ? `<button type="button" class="lnk" id="loginSyncBtn" style="background:none;border:0;cursor:pointer;font-size:13.5px;padding:0"><i class="fa-solid fa-rotate" style="margin-right:4px"></i>ดึงรายชื่อล่าสุด</button>` : ''}
               </div>
 
               <form id="loginForm" autocomplete="off">
@@ -3656,6 +3696,21 @@ window.ViewsCore = (function () {
       pwIn.type = show ? 'text' : 'password';
       this.innerHTML = show ? '<i class="fa-regular fa-eye-slash"></i>' : '<i class="fa-regular fa-eye"></i>';
     });
+
+    const loginSyncBtn = document.getElementById('loginSyncBtn');
+    if (loginSyncBtn) {
+      loginSyncBtn.addEventListener('click', async () => {
+        loginSyncBtn.textContent = 'กำลังดึงรายชื่อ...';
+        const res = await Store.syncFromCloud();
+        if (res && res.ok) {
+          Utils.toast(`อัปเดตรายชื่อล่าสุดแล้ว (${res.db.users.length} คน)`);
+          renderLogin();
+        } else {
+          Utils.toast('ไม่สามารถดึงรายชื่อจาก Google Sheets ได้');
+          loginSyncBtn.innerHTML = '<i class="fa-solid fa-rotate" style="margin-right:4px"></i>ดึงรายชื่อล่าสุด';
+        }
+      });
+    }
 
     // เริ่มต้นแอนิเมชันพื้นหลังเทคโนโลยีบนหน้าแรก
     Utils.startTechBgAnimation(document.getElementById('loginTechCanvas'), { count: 48, speed: 0.45, linkDist: 145 });
@@ -5468,6 +5523,13 @@ window.ViewsSettings = (function () {
         <b>ภาคเรียน → หัวข้อแท็บ → กลุ่มสาระการเรียนรู้</b> ให้อัตโนมัติ (รองรับทั้งโหมดรันใน Google Apps Script และโหมดเว็บแยกผ่าน GAS Web App URL)
       </div>
 
+      ${!Store.isGAS() ? `
+        <div class="note-box" style="background:var(--gold-l);color:var(--gold);margin-bottom:16px">
+          <b>สำคัญสำหรับการใช้งานผ่าน GitHub Pages / เว็บภายนอกข้ามเครื่อง:</b><br>
+          เพื่อให้ครูและผู้บริหารทุกคนบนเครื่องอื่นเห็นรายชื่อผู้ใช้และข้อมูลที่แอดมินบันทึกไว้เหมือนกันทั้งหมด ให้นำ <b>GAS Web App URL</b> ที่ได้จากการ Deploy <code>gas/Code.gs</code> ไปวางในไฟล์ <code>js/config.js</code> (ตรงช่อง <code>gasWebAppUrl: 'https://script.google.com/...'</code>) แล้วอัปโหลดขึ้น GitHub ด้วยครับ
+          ${d.gasWebAppUrl ? `<div style="margin-top:8px"><button type="button" class="btn ghost sm" id="btnCopyConfigLine"><i class="fa-regular fa-copy"></i>คัดลอกบรรทัดตั้งค่าสำหรับ js/config.js</button></div>` : ''}
+        </div>` : ''}
+
       <form id="driveForm">
         <div class="row c2">
           <label class="fld"><span class="lb">Google Drive Root Folder ID หรือ URL โฟลเดอร์หลัก</span>
@@ -5500,7 +5562,9 @@ window.ViewsSettings = (function () {
         <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:8px">
           <button class="btn" type="submit"><i class="fa-solid fa-floppy-disk"></i>บันทึกการตั้งค่า Google Drive</button>
           <button class="btn ghost" type="button" id="btnTestDrive"><i class="fa-solid fa-plug"></i>ทดสอบการเชื่อมต่อ Drive</button>
-          <button class="btn ghost" type="button" id="btnSyncCloudDb"><i class="fa-solid fa-rotate"></i>ซิงค์ฐานข้อมูลจาก Google Sheets</button>
+          <button class="btn ghost" type="button" id="btnDiagnoseSheets"><i class="fa-solid fa-table"></i>ตรวจสอบฐานข้อมูล Sheets</button>
+          <button class="btn ghost" type="button" id="btnPushLocalDb"><i class="fa-solid fa-cloud-arrow-up"></i>ส่งข้อมูลเครื่องนี้ขึ้น Sheets</button>
+          <button class="btn ghost" type="button" id="btnSyncCloudDb"><i class="fa-solid fa-rotate"></i>ดึงข้อมูลล่าสุดจาก Sheets</button>
           ${pendingFiles.length ? `<button class="btn ghost" type="button" id="btnSyncAll"><i class="fa-solid fa-cloud-arrow-up"></i>ซิงค์ไฟล์ที่รอส่งขึ้น Drive (${pendingFiles.length} ไฟล์)</button>` : ''}
         </div>
       </form>
@@ -5569,6 +5633,38 @@ window.ViewsSettings = (function () {
       resBox.innerHTML = '<span class="hint">กำลังทดสอบการเชื่อมต่อ...</span>';
       const res = await DriveService.testConnection(Store.loadDB());
       resBox.innerHTML = `<div class="note-box" style="background:${res.ok ? 'var(--ok-l)' : 'var(--red-l)'};color:${res.ok ? 'var(--ok)' : 'var(--red)'}">${esc(res.message || (res.ok ? 'เชื่อมต่อสำเร็จ' : 'เชื่อมต่อไม่สำเร็จ'))}</div>`;
+    });
+
+    const copyCfgBtn = document.getElementById('btnCopyConfigLine');
+    if (copyCfgBtn) {
+      copyCfgBtn.addEventListener('click', () => {
+        const line = `gasWebAppUrl: '${(Store.loadDB().drive && Store.loadDB().drive.gasWebAppUrl) || ''}',`;
+        if (navigator.clipboard) navigator.clipboard.writeText(line).then(() => Utils.toast('คัดลอกแล้ว: ' + line));
+        else prompt('คัดลอกบรรทัดนี้ไปวางใน js/config.js:', line);
+      });
+    }
+
+    document.getElementById('btnDiagnoseSheets').addEventListener('click', async () => {
+      const resBox = document.getElementById('driveTestResult');
+      resBox.innerHTML = '<span class="hint">กำลังตรวจสอบฐานข้อมูล Google Sheets...</span>';
+      const r = await Store.diagnoseCloud();
+      if (r && r.ok) {
+        resBox.innerHTML = `<div class="note-box" style="background:var(--ok-l);color:var(--ok)">
+          <b>เชื่อมต่อ Google Sheets สำเร็จ!</b> ชื่อไฟล์: <b>${esc(r.spreadsheetName)}</b><br>
+          ข้อมูลบนคลาวด์ปัจจุบัน: ผู้ใช้ <b>${r.usersCount} คน</b> · แท็บ <b>${r.tabsCount} แท็บ</b> · เอกสาร <b>${r.submissionsCount} ฉบับ</b> (v${r.dbVersion})
+          ${r.spreadsheetUrl ? ` · <a href="${esc(r.spreadsheetUrl)}" target="_blank" rel="noopener"><b>เปิดดู Google Sheets</b></a>` : ''}
+        </div>`;
+      } else {
+        resBox.innerHTML = `<div class="note-box" style="background:var(--red-l);color:var(--red)">เชื่อมต่อฐานข้อมูล Google Sheets ไม่สำเร็จ: ${esc((r && r.error) || 'ไม่ทราบสาเหตุ')}</div>`;
+      }
+    });
+
+    document.getElementById('btnPushLocalDb').addEventListener('click', async () => {
+      if (!confirm('ยืนยันการส่งข้อมูลทั้งหมดในเครื่องนี้ (รายชื่อผู้ใช้ แท็บ ปีการศึกษา เอกสาร) ขึ้นไปบันทึกบน Google Sheets ใช่หรือไม่?')) return;
+      const cur = Store.loadDB();
+      await Store.mutate('replaceFullDB', { db: cur });
+      Utils.okPop();
+      Utils.toast(`ส่งข้อมูลขึ้น Google Sheets แล้ว (ผู้ใช้ ${cur.users.length} คน)`);
     });
 
     document.getElementById('btnSyncCloudDb').addEventListener('click', async () => {
@@ -5695,14 +5791,13 @@ window.ViewsSettings = (function () {
 
     // บันทึกสิทธิ์ทันทีเมื่อแอดมินติ๊ก Checkbox
     box.querySelectorAll('input[data-perm-u]').forEach((cb) => {
-      cb.addEventListener('change', () => {
+      cb.addEventListener('change', async () => {
         const uidVal = cb.dataset.permU;
         const roleVal = cb.dataset.permR;
         const cur = Store.loadDB();
         const target = cur.users.find((x) => x.id === uidVal);
         if (!target) return;
 
-        // ป้องกันการถอดสิทธิ์แอดมินคนสุดท้ายของระบบ
         if (roleVal === 'admin' && !cb.checked) {
           const otherAdmins = cur.users.filter((x) => x.id !== uidVal && x.roles.includes('admin'));
           if (!otherAdmins.length) {
@@ -5716,7 +5811,7 @@ window.ViewsSettings = (function () {
         if (cb.checked) set.add(roleVal);
         else set.delete(roleVal);
         const nextRoles = Store.normalizeRoles(Array.from(set), target.position);
-        Store.mutate('updateUserRoles', { id: uidVal, roles: nextRoles });
+        await Store.mutate('updateUserRoles', { id: uidVal, roles: nextRoles });
         Utils.toast(`อัปเดตสิทธิ์ของ ${target.name} เรียบร้อยแล้ว`);
         renderSettings({ sub: 'users' });
       });
@@ -5767,11 +5862,12 @@ window.ViewsSettings = (function () {
         </form>
       `);
 
-      document.getElementById('userModalForm').addEventListener('submit', (e) => {
+      document.getElementById('userModalForm').addEventListener('submit', async (e) => {
         e.preventDefault();
         const f = e.target;
+        const subBtn = f.querySelector('button[type="submit"]');
+        if (subBtn) { subBtn.disabled = true; subBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i>กำลังบันทึก...'; }
         const checkedRoles = Array.from(f.querySelectorAll('input[name="erole"]:checked')).map((x) => x.value);
-        const cur = Store.loadDB();
         const nextU = Object.assign({}, u, {
           name: f.name.value.trim(),
           position: f.position.value,
@@ -5781,10 +5877,10 @@ window.ViewsSettings = (function () {
           phone: f.phone.value.trim(),
           roles: Store.normalizeRoles(checkedRoles, f.position.value)
         });
-        Store.mutate('upsertUser', { user: nextU });
+        await Store.mutate('upsertUser', { user: nextU });
         Utils.closeModal();
         Utils.okPop();
-        Utils.toast(isEdit ? 'บันทึกข้อมูลผู้ใช้แล้ว' : 'เพิ่มผู้ใช้งานใหม่เรียบร้อยแล้ว');
+        Utils.toast(isEdit ? 'บันทึกข้อมูลผู้ใช้และซิงค์ขึ้นระบบแล้ว' : 'เพิ่มผู้ใช้งานใหม่และซิงค์ขึ้นระบบแล้ว');
         renderSettings({ sub: 'users' });
       });
     }
@@ -5878,8 +5974,10 @@ window.ViewsSettings = (function () {
         }
       });
 
-      document.getElementById('impConfirmBtn').addEventListener('click', () => {
+      document.getElementById('impConfirmBtn').addEventListener('click', async () => {
         if (!parsedRows.length) return;
+        const confirmBtn = document.getElementById('impConfirmBtn');
+        if (confirmBtn) { confirmBtn.disabled = true; confirmBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i>กำลังบันทึกขึ้นฐานข้อมูล...'; }
         const skipDup = document.getElementById('impSkipDup').checked;
         const cur = Store.loadDB();
         const existingNames = new Set(cur.users.map((u) => u.name.trim().toLowerCase()));
@@ -5910,10 +6008,10 @@ window.ViewsSettings = (function () {
           if (eKey) existingEmails.add(eKey);
           added++;
         });
-        if (newUsers.length) Store.mutate('bulkImportUsers', { users: newUsers, skipDup });
+        if (newUsers.length) await Store.mutate('bulkImportUsers', { users: newUsers, skipDup });
         Utils.closeModal();
         Utils.okPop();
-        Utils.toast(`นำเข้าข้อมูลครูสำเร็จ ${added} คน` + (skipped ? ` (ข้ามรายการซ้ำ ${skipped} คน)` : '') + ' — สามารถติ๊กกำหนดสิทธิ์ต่อได้ทันที', 3800);
+        Utils.toast(`นำเข้าข้อมูลครูสำเร็จ ${added} คน` + (skipped ? ` (ข้ามรายการซ้ำ ${skipped} คน)` : '') + ' — ซิงค์ฐานข้อมูลเรียบร้อยแล้ว', 3800);
         renderSettings({ sub: 'users' });
       });
     }

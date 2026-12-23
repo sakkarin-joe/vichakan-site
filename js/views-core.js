@@ -82,11 +82,17 @@ window.ViewsCore = (function () {
 
               <div class="login-tabs" id="loginModeTabs" role="tablist">
                 <button type="button" class="login-tab on" data-ltab="teacher" role="tab" aria-selected="true">
-                  <i class="fa-solid fa-chalkboard-user"></i>ครู / บุคลากร
+                  <i class="fa-solid fa-chalkboard-user"></i>ครู / บุคลากร (${teacherUsers.length})
                 </button>
                 <button type="button" class="login-tab" data-ltab="exec" role="tab" aria-selected="false">
-                  <i class="fa-solid fa-crown"></i>ผู้บริหาร
+                  <i class="fa-solid fa-crown"></i>ผู้บริหาร (${execUsers.length})
                 </button>
+              </div>
+              <div id="loginCloudNote" style="margin:-8px 0 14px;font-size:13.5px;color:var(--ink-3);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+                <span>${Store.hasCloudEndpoint(db)
+                  ? `<i class="fa-solid fa-cloud-check" style="color:var(--ok);margin-right:5px"></i>เชื่อมฐานข้อมูลกลางแล้ว (${db.users.length} คน)`
+                  : `<i class="fa-solid fa-circle-info" style="color:var(--gold);margin-right:5px"></i>ข้อมูลในเครื่องนี้ (${db.users.length} คน) · หากใช้ผ่าน GitHub Pages ให้ตั้งค่า GAS Web App URL ใน <code>js/config.js</code>`}</span>
+                ${Store.hasCloudEndpoint(db) ? `<button type="button" class="lnk" id="loginSyncBtn" style="background:none;border:0;cursor:pointer;font-size:13.5px;padding:0"><i class="fa-solid fa-rotate" style="margin-right:4px"></i>ดึงรายชื่อล่าสุด</button>` : ''}
               </div>
 
               <form id="loginForm" autocomplete="off">
@@ -207,6 +213,21 @@ window.ViewsCore = (function () {
       pwIn.type = show ? 'text' : 'password';
       this.innerHTML = show ? '<i class="fa-regular fa-eye-slash"></i>' : '<i class="fa-regular fa-eye"></i>';
     });
+
+    const loginSyncBtn = document.getElementById('loginSyncBtn');
+    if (loginSyncBtn) {
+      loginSyncBtn.addEventListener('click', async () => {
+        loginSyncBtn.textContent = 'กำลังดึงรายชื่อ...';
+        const res = await Store.syncFromCloud();
+        if (res && res.ok) {
+          Utils.toast(`อัปเดตรายชื่อล่าสุดแล้ว (${res.db.users.length} คน)`);
+          renderLogin();
+        } else {
+          Utils.toast('ไม่สามารถดึงรายชื่อจาก Google Sheets ได้');
+          loginSyncBtn.innerHTML = '<i class="fa-solid fa-rotate" style="margin-right:4px"></i>ดึงรายชื่อล่าสุด';
+        }
+      });
+    }
 
     // เริ่มต้นแอนิเมชันพื้นหลังเทคโนโลยีบนหน้าแรก
     Utils.startTechBgAnimation(document.getElementById('loginTechCanvas'), { count: 48, speed: 0.45, linkDist: 145 });

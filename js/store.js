@@ -348,23 +348,26 @@ window.Store = (function () {
 
   function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
 
+  let lastCloudError = '';
+
   async function drainQueue() {
-    if (draining) return;
+    if (draining) return { ok: true, cloudSynced: false };
     const db = loadDB();
-    if (!hasCloudEndpoint(db)) return;
+    if (!hasCloudEndpoint(db)) return { ok: true, cloudSynced: false, localOnly: true };
     const gasUrl = db.drive && db.drive.gasWebAppUrl;
     let queue = readQueue();
-    if (!queue.length) return;
+    if (!queue.length) return { ok: true, cloudSynced: true };
 
     draining = true;
+    lastCloudError = '';
     syncState.status = 'syncing';
     emitSyncState();
+    let allOk = true;
 
     try {
       while (queue.length > 0) {
         const job = queue[0];
         let res = null;
-        // ลองส่งซ้ำอัตโนมัติสูงสุด 3 ครั้งพร้อม Jitter Backoff เมื่อเจอ LOCK_BUSY หรือเน็ตสะดุด
         for (let attempt = 0; attempt < 3; attempt++) {
           const curSeed = sanitizeDB(loadDB());
           res = await callCloudMutateOnce(job.op, job.data, curSeed, gasUrl);
@@ -380,7 +383,6 @@ window.Store = (function () {
           if (res.db) {
             const merged = sanitizeDB(res.db);
             if (gasUrl && !merged.drive.gasWebAppUrl) merged.drive.gasWebAppUrl = gasUrl;
-            // คงไฟล์แนบในเครื่องไว้สำหรับรายการที่ยังไม่ได้ซิงค์ขึ้น Drive
             const localNow = loadDB();
             const localDataMap = {};
             localNow.submissions.forEach((s) => { if (s.fileDataUrl) localDataMap[s.id] = s.fileDataUrl; });
@@ -389,20 +391,23 @@ window.Store = (function () {
           }
           syncState.lastSyncedAt = new Date().toISOString();
         } else if (res && !res.retryable) {
-          // error ถาวร (เช่น เอกสารถูกลบไปแล้ว) -> ปลดคิวออกเพื่อไม่ให้ค้างรายการอื่น
+          allOk = false;
+          lastCloudError = (res && res.error) || 'เซิร์ฟเวอร์ปฏิเสธการบันทึก';
           queue.shift();
           writeQueue(queue);
         } else {
-          // เน็ตหลุดหรือคิวเต็มชั่วคราว -> เก็บคิวไว้แล้วลองใหม่รอบถัดไป
+          allOk = false;
+          lastCloudError = (res && res.error) || 'ไม่สามารถเชื่อมต่อฐานข้อมูล Google Sheets ได้';
           syncState.status = 'queued';
           emitSyncState();
           break;
         }
       }
       if (readQueue().length === 0) {
-        syncState.status = 'synced';
+        syncState.status = allOk ? 'synced' : 'offline';
         emitSyncState();
       }
+      return { ok: allOk, cloudSynced: allOk, error: lastCloudError };
     } finally {
       draining = false;
     }
@@ -410,6 +415,7 @@ window.Store = (function () {
 
   /**
    * ฟังก์ชันหลักสำหรับการแก้ไขข้อมูลทุกจุดในระบบ (Atomic + Multi-User Safe)
+   * หากซิงค์ขึ้น Google Sheets ไม่สำเร็จ จะแจ้งเตือนสาเหตุทันที (ไม่กลืน Error เงียบ ๆ)
    */
   async function mutate(op, data) {
     const cur = loadDB();
@@ -417,7 +423,6 @@ window.Store = (function () {
     try {
       writeLocalDB(updated);
     } catch (_) {
-      // กรณีไฟล์ใน localStorage เต็มโควตาเบราว์เซอร์ ให้ล้าง dataUrl เก่าที่ซิงค์ Drive แล้ว
       updated.submissions.forEach((s) => { if (s.driveStatus === 'synced') s.fileDataUrl = ''; });
       writeLocalDB(updated);
     }
@@ -426,9 +431,38 @@ window.Store = (function () {
       const q = readQueue();
       q.push({ id: Utils.uid('q'), op, data: prepareCloudData(op, data), at: new Date().toISOString() });
       writeQueue(q);
-      await drainQueue();
+      const syncRes = await drainQueue();
+      if (syncRes && !syncRes.ok && syncRes.error && typeof Utils !== 'undefined' && Utils.toast) {
+        Utils.toast('บันทึกในเครื่องแล้ว แต่ซิงค์ขึ้น Google Sheets ไม่สำเร็จ: ' + syncRes.error, 5500);
+      }
     }
     return loadDB();
+  }
+
+  async function diagnoseCloud() {
+    const db = loadDB();
+    if (!hasCloudEndpoint(db)) {
+      return { ok: false, error: 'ยังไม่ได้เชื่อมต่อ Google Apps Script (กรุณาเปิดผ่านลิงก์ Apps Script หรือตั้งค่า GAS Web App URL)' };
+    }
+    const gasUrl = db.drive && db.drive.gasWebAppUrl;
+    if (isGAS()) {
+      return runGasWithTimeout((done) => {
+        window.google.script.run
+          .withSuccessHandler((res) => done(res || { ok: false, error: 'ไม่มีข้อมูลตอบกลับ' }))
+          .withFailureHandler((err) => done({ ok: false, error: err.message }))
+          .apiDiagnose();
+      }, 8000, { ok: false, error: 'หมดเวลาเชื่อมต่อ Google Sheets' });
+    }
+    try {
+      const resp = await fetchWithTimeout(gasUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify({ action: 'diagnose' })
+      }, 8000);
+      return await resp.json();
+    } catch (err) {
+      return { ok: false, error: err.message };
+    }
   }
 
   // คง saveDB ไว้เพื่อความเข้ากันได้ย้อนหลัง (เรียกผ่าน replaceFullDB)
@@ -675,7 +709,7 @@ window.Store = (function () {
   return {
     isGAS, hasCloudEndpoint, isExecutive, normalizeRoles,
     loadDB, saveDB, mutate, resetDB,
-    syncFromCloud, drainQueue, startAutoSync, onSyncStateChange, getSyncState,
+    syncFromCloud, drainQueue, diagnoseCloud, startAutoSync, onSyncStateChange, getSyncState,
     getSession, setSession, clearSession, verifyPassword,
     getCurrentUser, getActiveRole, hasRole,
     getTeachersOnly, getExecutivesOnly,

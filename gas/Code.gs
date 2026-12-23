@@ -14,6 +14,9 @@
 
 const ACAD_GAS = {
   APP_TITLE: 'กลุ่มบริหารงานวิชาการ โรงเรียนสุรศักดิ์วิทยาคม',
+  // (ไม่บังคับ) ระบุ Google Spreadsheet ID หากต้องการเจาะจงไฟล์ Google Sheets เอง
+  // หากเว้นว่างและไม่ได้ผูกกับชีต ระบบจะสร้างไฟล์ Google Sheets ฐานข้อมูลให้อัตโนมัติและจำ ID ไว้ถาวร!
+  SPREADSHEET_ID: '',
   SHARE_MODE: 'DOMAIN_WITH_LINK', // 'DOMAIN_WITH_LINK' หรือ 'ANYONE_WITH_LINK'
   CHUNK_SIZE: 40000,
   CACHE_TTL_SEC: 300,
@@ -48,6 +51,9 @@ function doPost(e) {
     let result;
 
     switch (payload.action) {
+      case 'diagnose':
+        result = apiDiagnose();
+        break;
       case 'getVersion':
         result = apiGetVersion();
         break;
@@ -86,10 +92,31 @@ function doPost(e) {
   }
 }
 
-function setupAcademicSheets() {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
-  if (!ss) return { ok: false, error: 'กรุณาเปิด Apps Script จากไฟล์ Google Sheets' };
+/**
+ * ค้นหา Google Sheets ฐานข้อมูลอย่างปลอดภัย (รองรับทั้งแบบผูกกับชีต, ระบุ ID, และ Standalone Apps Script)
+ */
+function getDbSpreadsheet_() {
+  try {
+    const active = SpreadsheetApp.getActiveSpreadsheet();
+    if (active) return active;
+  } catch (_) {}
 
+  const props = PropertiesService.getScriptProperties();
+  const savedId = String(ACAD_GAS.SPREADSHEET_ID || props.getProperty('ACAD_SPREADSHEET_ID') || '').trim();
+  if (savedId) {
+    try {
+      return SpreadsheetApp.openById(savedId);
+    } catch (_) {}
+  }
+
+  // สร้างไฟล์ Google Sheets ฐานข้อมูลให้อัตโนมัติ (กรณีสร้าง Apps Script แบบ Standalone)
+  const created = SpreadsheetApp.create('ฐานข้อมูล_กลุ่มบริหารงานวิชาการ_โรงเรียนสุรศักดิ์วิทยาคม');
+  props.setProperty('ACAD_SPREADSHEET_ID', created.getId());
+  return created;
+}
+
+function setupAcademicSheets() {
+  const ss = getDbSpreadsheet_();
   Object.keys(ACAD_GAS.SHEETS).forEach((name) => {
     let sh = ss.getSheetByName(name);
     if (!sh) sh = ss.insertSheet(name);
@@ -100,7 +127,27 @@ function setupAcademicSheets() {
       sh.setFrozenRows(1);
     }
   });
-  return { ok: true, message: 'เตรียมตารางฐานข้อมูล Google Sheets พร้อมรองรับการใช้งานหลายคนแล้ว' };
+  return { ok: true, spreadsheetId: ss.getId(), spreadsheetUrl: ss.getUrl(), message: 'เตรียมตารางฐานข้อมูล Google Sheets พร้อมรองรับการใช้งานหลายคนแล้ว' };
+}
+
+function apiDiagnose() {
+  try {
+    const ss = getDbSpreadsheet_();
+    if (!ss.getSheetByName('APP_STATE')) setupAcademicSheets();
+    const db = readStateFromSheet_(ss);
+    return {
+      ok: true,
+      spreadsheetId: ss.getId(),
+      spreadsheetName: ss.getName(),
+      spreadsheetUrl: ss.getUrl(),
+      dbVersion: db ? Number(db.dbVersion || 1) : 0,
+      usersCount: db && Array.isArray(db.users) ? db.users.length : 0,
+      tabsCount: db && Array.isArray(db.tabs) ? db.tabs.length : 0,
+      submissionsCount: db && Array.isArray(db.submissions) ? db.submissions.length : 0
+    };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
 }
 
 /* ---------- ระบบ CacheService (เร่งความเร็วการอ่านพร้อมกันหลายคน) ---------- */
@@ -212,8 +259,7 @@ function apiGetVersion() {
     const cache = CacheService.getScriptCache();
     const ver = cache.get('ACAD_DB_VER');
     if (ver) return { ok: true, dbVersion: Number(ver) };
-    const ss = SpreadsheetApp.getActiveSpreadsheet();
-    if (!ss) return { ok: false, error: 'ไม่พบ Google Sheets' };
+    const ss = getDbSpreadsheet_();
     const db = readStateFromSheet_(ss);
     const v = db ? Number(db.dbVersion || 1) : 0;
     cache.put('ACAD_DB_VER', String(v), ACAD_GAS.CACHE_TTL_SEC);
@@ -232,13 +278,12 @@ function apiLoadDB() {
     if (cached && cached.db) {
       return { ok: true, db: cached.db, dbVersion: cached.version, fromCache: true };
     }
-    const ss = SpreadsheetApp.getActiveSpreadsheet();
-    if (!ss) return { ok: false, error: 'ไม่พบไฟล์ Google Sheets' };
+    const ss = getDbSpreadsheet_();
     const db = readStateFromSheet_(ss);
-    if (!db) return { ok: true, db: null, dbVersion: 0 };
+    if (!db) return { ok: true, db: null, dbVersion: 0, spreadsheetUrl: ss.getUrl() };
     const v = Number(db.dbVersion || 1);
     writeCacheJson_(JSON.stringify(db), v);
-    return { ok: true, db: db, dbVersion: v, fromCache: false };
+    return { ok: true, db: db, dbVersion: v, fromCache: false, spreadsheetUrl: ss.getUrl() };
   } catch (err) {
     return { ok: false, error: err.message };
   }
@@ -263,11 +308,11 @@ function apiMutate(op, data, seedDb) {
   }
 
   try {
-    const ss = SpreadsheetApp.getActiveSpreadsheet();
-    if (!ss) return { ok: false, error: 'ไม่พบไฟล์ Google Sheets' };
+    const ss = getDbSpreadsheet_();
     if (!ss.getSheetByName('APP_STATE')) setupAcademicSheets();
 
     let db = readStateFromSheet_(ss);
+    const wasEmpty = !db;
     if (!db) {
       db = seedDb || { school: {}, drive: {}, email: {}, term: '', terms: [], tabs: [], users: [], submissions: [], dbVersion: 0 };
     }
@@ -276,7 +321,7 @@ function apiMutate(op, data, seedDb) {
     db.terms = Array.isArray(db.terms) ? db.terms : [];
     db.submissions = Array.isArray(db.submissions) ? db.submissions : [];
 
-    let dirtyUsers = false, dirtyTabs = false, dirtySubs = false;
+    let dirtyUsers = wasEmpty, dirtyTabs = wasEmpty, dirtySubs = wasEmpty;
 
     switch (op) {
       case 'upsertSubmission': {
@@ -501,8 +546,7 @@ function appendEmailLog_(row) {
   const lock = LockService.getScriptLock();
   try {
     if (!lock.tryLock(8000)) return;
-    const ss = SpreadsheetApp.getActiveSpreadsheet();
-    if (!ss) return;
+    const ss = getDbSpreadsheet_();
     let sh = ss.getSheetByName('EMAIL_LOGS');
     if (!sh) {
       setupAcademicSheets();
