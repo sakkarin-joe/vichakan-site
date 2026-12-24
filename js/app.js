@@ -9,6 +9,7 @@ window.App = (function () {
   const routes = {
     dash:          () => ViewsCore.renderDash(),
     tasks:         () => ViewsCore.renderTasks(),
+    calendar:      () => ViewsCore.renderCalendar(),
     tab:           (p) => ViewsAcademic.renderTab(p),
     review_queue:  () => ViewsReview.renderReviewQueue(),
     school_report: () => ViewsReview.renderSchoolReport(),

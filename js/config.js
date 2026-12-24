@@ -19,7 +19,8 @@ window.APP_CONFIG = {
     deputyName: '',
     deputyTitle: 'รองผู้อำนวยการกลุ่มบริหารงานวิชาการ',
     academicHeadName: '',
-    defaultPasscode: 'sswk1234'
+    defaultPasscode: 'sswk1234',
+    calendarUrl: 'https://script.google.com/macros/s/AKfycbyySVamH0XoHYTaxkhcPXyHbNq5ePyszgVG4bLUGxqyLc3BStxD-UetHPyGaBMJGhYl/exec'
   },
 
   // การตั้งค่า Google Drive เริ่มต้น (แอดมินแก้ไขได้ในแท็บตั้งค่า)

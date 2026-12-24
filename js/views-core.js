@@ -392,6 +392,7 @@ window.ViewsCore = (function () {
       <div class="nav-group">${isExec ? 'ภาพรวมผู้บริหาร' : 'ภาพรวมวิชาการ'}</div>
       ${item('dash', 'fa-gauge-high', isExec ? 'แดชบอร์ดผู้บริหาร' : 'แดชบอร์ดวิชาการ', 'violet')}
       ${!isExec ? item('tasks', 'fa-clipboard-check', 'กำหนดส่งงานวิชาการ', 'violet', pendingMyTabs || '') : ''}
+      ${item('calendar', 'fa-calendar-days', 'ปฏิทินวิชาการ', 'sky')}
     `;
 
     // ส่วนตรวจและอนุมัติเอกสาร (แสดงเมื่อใช้งานในบทบาท หัวหน้ากลุ่มสาระฯ / หัวหน้างานวิชาการ / รอง ผอ. / ผอ. / แอดมิน)
@@ -958,5 +959,70 @@ window.ViewsCore = (function () {
     `;
   }
 
-  return { roleInfo, statusBadge, driveBadge, footerHtml, renderLogin, refreshLoginFromStore, renderShell, renderDash, renderTasks };
+  /**
+   * หน้าปฏิทินวิชาการ (ฝังเว็บแอปปฏิทินวิชาการภายในหน้าเว็บแอปด้วย iframe)
+   */
+  function renderCalendar() {
+    const db = Store.loadDB();
+    const rawUrl = (db.school && db.school.calendarUrl) || APP_CONFIG.school.calendarUrl || '';
+    const calUrl = String(rawUrl).replace(/[?&]authuser=\d+/gi, '').trim();
+    const el = renderShell('calendar', 'ปฏิทินวิชาการ');
+
+    if (!calUrl) {
+      el.innerHTML = `<div class="card"><div class="empty"><b>ยังไม่ได้ตั้งค่าลิงก์ปฏิทินวิชาการ</b>กรุณาระบุ <code>calendarUrl</code> ใน <code>js/config.js</code></div></div>`;
+      return;
+    }
+
+    el.innerHTML = `
+      <div class="card" style="padding:14px 16px">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:12px">
+          <div>
+            <h2 style="margin:0;display:flex;align-items:center;gap:8px">
+              <i class="fa-solid fa-calendar-days" style="color:var(--brand)"></i>ปฏิทินวิชาการ ${esc(db.school.name)}
+            </h2>
+            <p class="sub" style="margin:2px 0 0">แสดงผลแบบฝังภายในระบบ · หากหน้าปฏิทินไม่แสดงสามารถกดปุ่ม “เปิดในแท็บใหม่” ได้</p>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button type="button" class="btn ghost sm" id="btnReloadCal"><i class="fa-solid fa-rotate"></i>รีโหลดปฏิทิน</button>
+            <a class="btn sm" href="${esc(calUrl)}" target="_blank" rel="noopener"><i class="fa-solid fa-up-right-from-square"></i>เปิดในแท็บใหม่</a>
+          </div>
+        </div>
+
+        <div style="position:relative;width:100%;height:calc(100vh - 235px);min-height:620px;border:1px solid var(--line);border-radius:var(--r-md,12px);overflow:hidden;background:#fff">
+          <div id="calLoading" style="position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;background:rgba(255,255,255,.94);color:var(--ink-3);font-size:15px;z-index:2">
+            <i class="fa-solid fa-spinner fa-spin" style="font-size:26px;color:var(--brand)"></i>
+            <span>กำลังโหลดระบบปฏิทินวิชาการ...</span>
+          </div>
+          <iframe
+            id="calIframe"
+            src="${esc(calUrl)}"
+            title="ระบบปฏิทินวิชาการ โรงเรียนสุรศักดิ์วิทยาคม"
+            style="width:100%;height:100%;border:0;display:block;background:#fff"
+            allow="fullscreen; clipboard-read; clipboard-write"
+            loading="eager"
+          ></iframe>
+        </div>
+      </div>
+    `;
+
+    const iframe = document.getElementById('calIframe');
+    const loader = document.getElementById('calLoading');
+    const reloadBtn = document.getElementById('btnReloadCal');
+
+    function hideLoader() {
+      if (loader) loader.style.display = 'none';
+    }
+    if (iframe) {
+      iframe.addEventListener('load', hideLoader);
+      setTimeout(hideLoader, 12000);
+    }
+    if (reloadBtn && iframe) {
+      reloadBtn.addEventListener('click', () => {
+        if (loader) loader.style.display = 'flex';
+        iframe.src = calUrl;
+      });
+    }
+  }
+
+  return { roleInfo, statusBadge, driveBadge, footerHtml, renderLogin, refreshLoginFromStore, renderShell, renderDash, renderTasks, renderCalendar };
 })();
